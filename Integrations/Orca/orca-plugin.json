@@ -1,0 +1,13 @@
+{
+  "manifestVersion": 2,
+  "id": "petbell",
+  "version": "1.1.0",
+  "name": "伴铃 · PetBell",
+  "description": "将代理的状态、结果和窗格代号交给本机运行中的伴铃。不会发送标题、提示词或回复。",
+  "engines": { "orca": ">=1.4.322" },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "main.mjs",
+  "capabilities": [{ "kind": "agent:read" }],
+  "contributes": { "events": [{ "on": "agent.status.changed" }] }
+}

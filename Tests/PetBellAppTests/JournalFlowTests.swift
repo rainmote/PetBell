@@ -1,0 +1,115 @@
+#if DEBUG
+    import Foundation
+    import PetBellCore
+    import XCTest
+    @testable import PetBell
+
+    final class JournalFlowTests: XCTestCase {
+        @MainActor func testWatcherToBalloonAndHookDeduplication() async throws {
+            let fm = FileManager.default
+            let root = fm.temporaryDirectory.appendingPathComponent("petbell-flow-\(UUID())")
+            let home = Home(root: root, env: [:])
+            let fmt = DateFormatter()
+            fmt.locale = Locale(identifier: "en_US_POSIX")
+            fmt.dateFormat = "yyyy/MM/dd"
+            let codex = home.codex.appendingPathComponent("sessions/" + fmt.string(from: Date()))
+            let claude = home.claude.appendingPathComponent("projects/-test")
+            for path in [codex, claude] { try fm.createDirectory(at: path, withIntermediateDirectories: true) }
+            let model = PetModel(home: home, preview: true, history: HistoryStore(home))
+            model.quiet = false
+            model.confirmAlerts = true
+            model.finishAlerts = true
+            model.startTestJournals()
+            defer {
+                model.stop()
+                try? fm.removeItem(at: root)
+            }
+            @MainActor func wait(_ description: String, for check: () -> Bool) async throws {
+                let start = Date()
+                while !check() && Date().timeIntervalSince(start) < 5 {
+                    try await Task.sleep(nanoseconds: 20_000_000)
+                }
+                let elapsed = Int(Date().timeIntervalSince(start) * 1000)
+                print("PetBell flow \(description) \(elapsed) ms")
+                XCTAssertTrue(check(), description)
+            }
+            func line(_ type: String, _ payload: Object) throws -> Data {
+                var data = try JSONSerialization.data(
+                    withJSONObject: [
+                        "timestamp": Date().timeIntervalSince1970,
+                        "type": type, "payload": payload,
+                    ] as Object)
+                data.append(10)
+                return data
+            }
+            try await wait("startup") {
+                model.links[.codex] != nil && model.links[.claude] != nil
+                    && fm.fileExists(atPath: home.inbox.appendingPathComponent(".listening").path)
+            }
+            let file = codex.appendingPathComponent("rollout-test.jsonl")
+            let names = home.codex.appendingPathComponent("session_index.jsonl")
+            try Data("{\"id\":\"direct\",\"thread_name\":\"Check output\"}\n".utf8).write(to: names)
+            let meta = try line(
+                "session_meta", ["id": "direct", "originator": "Codex Desktop", "cwd": "/tmp/Fixture"])
+            let start = try line("event_msg", ["type": "task_started", "turn_id": "1"])
+            try (meta + start).write(to: file, options: .atomic)
+            try await wait("codex-start") { model.workingCount == 1 }
+            XCTAssertEqual(model.running.first?.conversation, "Check output")
+            let out = try FileHandle(forWritingTo: file)
+            defer { try? out.close() }
+            try out.seekToEnd()
+            try out.write(
+                contentsOf: line(
+                    "response_item", ["type": "function_call", "call_id": "ask", "name": "request_user_input"]))
+            try await wait("codex-question") { model.balloon?.phase == .waiting }
+            try BridgeEvent(.codex, key: "direct", state: "waiting", run: "1").enqueue(home: home)
+            try await wait("permission-hook") { model.lastHook[.codex] != nil }
+            XCTAssertEqual(model.balloon?.sub, "Check output")
+            XCTAssertEqual(model.balloon?.project, "Fixture")
+            let waitID = model.balloon?.id
+            try Data("{\"id\":\"direct\",\"thread_name\":\"Revised name\"}\n".utf8).write(
+                to: names, options: .atomic)
+            model.rescanJournals()
+            try await wait("renamed-while-waiting") { model.balloon?.sub == "Revised name" }
+            XCTAssertEqual(model.balloon?.id, waitID)
+            XCTAssertEqual(model.recent.count, 1)
+            try out.write(contentsOf: line("response_item", ["type": "function_call_output", "call_id": "ask"]))
+            try await wait("codex-resume") { model.workingCount == 1 && model.balloon == nil }
+            try out.write(contentsOf: line("event_msg", ["type": "task_complete", "turn_id": "1"]))
+            try await wait("codex-done") { model.balloon?.phase == .completed }
+            XCTAssertEqual(model.balloon?.sub, "Revised name")
+            XCTAssertEqual(model.glance().done.first?.row.conversation, "Revised name")
+            model.hideCurrent(ack: true)
+            XCTAssertEqual(model.recent.count, 2)
+            let other = claude.appendingPathComponent("task.jsonl")
+            let row: Object = [
+                "type": "user", "uuid": "input", "sessionId": "test", "timestamp": Date().timeIntervalSince1970,
+            ]
+            try (JSONSerialization.data(withJSONObject: row) + Data([10])).write(to: other)
+            try await wait("claude-start") { model.workingCount == 1 }
+            let otherHandle = try FileHandle(forWritingTo: other)
+            defer { try? otherHandle.close() }
+            try otherHandle.seekToEnd()
+            let end: Object = [
+                "type": "assistant", "sessionId": "test", "timestamp": Date().timeIntervalSince1970,
+                "message": ["stop_reason": "end_turn"],
+            ]
+            try otherHandle.write(contentsOf: JSONSerialization.data(withJSONObject: end) + Data([10]))
+            try await wait("claude-done") {
+                model.balloon?.phase == .completed && model.balloon?.source == .claude
+            }
+            XCTAssertEqual(model.recent.count, 3)
+            model.toggle(.claude, false)
+            model.toggle(.codex, false)
+            XCTAssertTrue(model.running.isEmpty)
+            try out.write(contentsOf: line("event_msg", ["type": "task_started", "turn_id": "2"]))
+            try await Task.sleep(nanoseconds: 350_000_000)
+            XCTAssertFalse(model.running.contains(where: { $0.source == .codex }))
+            model.toggle(.codex, true)
+            try await wait("cold-reconnect") { model.workingCount == 1 }
+            XCTAssertEqual(model.recent.count, 3)
+            model.stop()
+            XCTAssertFalse(fm.fileExists(atPath: home.inbox.appendingPathComponent(".listening").path))
+        }
+    }
+#endif

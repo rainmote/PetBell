@@ -1,0 +1,14 @@
+伴铃 PetBell · macOS 本地任务提醒工具
+
+「橘子团」和「薄荷啾」由本项目的 Tools/DrawCompanions.swift 绘制。
+伴铃的图标由 Tools/Icon.swift 绘制。
+应用程序图标由 macOS 从用户已安装的程序读取，归各自权利人所有。
+
+外部视频目录兼容性参考
+PC2005-cloud / dsh-pet
+https://github.com/PC2005-cloud/dsh-pet
+历史版本支持的「大肥鱼」形象原型出自 @上善无形，相关设计出自 @ZipZipPipe。
+本项目不含该项目的视频、角色形象或程序代码。
+个人导入的素材保存在本机，使用前请确认相应权利。
+
+© 2026 伴铃 PetBell。保留所有权利。暂未授权第三方再分发本项目的代码、应用或原创角色。

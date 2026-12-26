@@ -1,0 +1,9 @@
+* text=auto
+*.swift text eol=lf
+*.sh text eol=lf
+*.mjs text eol=lf
+*.cjs text eol=lf
+*.ts text eol=lf
+*.py text eol=lf
+*.sha256 text eol=lf
+*.png binary

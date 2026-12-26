@@ -1,0 +1,237 @@
+import Foundation
+
+public enum Source: String, CaseIterable, Codable, Sendable, Identifiable {
+    case t3, orca, openDesign, codex, claude
+    public var id: String { rawValue }
+    public var name: String {
+        switch self {
+        case .t3: return "T3 Code"
+        case .orca: return "Orca"
+        case .openDesign: return "Open Design"
+        case .codex: return "Codex"
+        case .claude: return "Claude Code"
+        }
+    }
+}
+
+public enum Phase: String, Codable, Sendable {
+    case working, waiting, completed, ended, cancelled, failed, idle
+    public var active: Bool { self == .working || self == .waiting }
+    public var terminal: Bool { !active && self != .idle }
+    public var attention: Bool { self == .waiting || self == .completed || self == .ended || self == .failed }
+    public var title: String {
+        switch self {
+        case .working: return "进行中"
+        case .waiting: return "需要确认"
+        case .completed: return "任务完成"
+        case .ended: return "本轮结束"
+        case .failed: return "任务出错"
+        case .cancelled: return "已停止"
+        case .idle: return "待机"
+        }
+    }
+}
+
+public struct Key: Hashable, Sendable {
+    public var source: Source
+    public var session: String
+    public init(_ source: Source, _ session: String) {
+        self.source = source
+        self.session = session
+    }
+}
+
+public struct Signal: Sendable {
+    public var key: Key
+    public var phase: Phase
+    public var run: String
+    public var label: String
+    /// Project and conversation are independent. nil means this transport does not
+    /// know the name (e.g. a permission hook). An explicit empty string clears it.
+    public var conversation: String?
+    public internal(set) var namesOnly = false
+    public var at: Date
+    public var baseline: Bool
+    public var detail: String
+    public var source: Source { key.source }
+    public init(
+        _ source: Source, _ session: String, _ phase: Phase, run: String = "", label: String = "",
+        conversation: String? = nil, at: Date = Date(), baseline: Bool = false, detail: String = ""
+    ) {
+        self.key = Key(source, session)
+        self.phase = phase
+        self.run = run
+        self.label = label
+        self.conversation = conversation.map { shortLabel($0) }
+        self.at = at
+        self.baseline = baseline
+        self.detail = detail
+    }
+}
+
+public struct Row: Identifiable, Sendable {
+    public var id: Key { signal.key }
+    public var signal: Signal
+    public var serial: Int
+    public init(signal: Signal, serial: Int) {
+        self.signal = signal
+        self.serial = serial
+    }
+    public var phase: Phase { signal.phase }
+    public var source: Source { signal.source }
+    public var label: String { signal.label }
+    public var conversation: String { signal.conversation ?? "" }
+    public var at: Date { signal.at }
+}
+public struct Notice: Identifiable, Sendable {
+    public let id: UUID
+    public let row: Row
+    public let at: Date
+    public var opened: Bool
+    public init(_ row: Row, at: Date = Date(), id: UUID = UUID(), opened: Bool = false) {
+        self.opened = opened
+        self.id = id
+        self.row = row
+        self.at = at
+    }
+}
+
+// All adapters converge here. Never retain a prompt, command line or assistant response.
+public struct Ledger {
+    private var sessions: [Key: Row] = [:]
+    // Recent closed runs survive a transient disappearance from a transport. Keep the
+    // window small and expire it even if a pane was deleted before the next trim.
+    private struct Closure {
+        var ids: [String]
+        var at: Date
+    }
+    private var closed: [Key: Closure] = [:]
+    private var generation = 0
+    public init() {}
+    public var active: [Row] {
+        sessions.values.filter { $0.phase.active }.sorted {
+            $0.phase == $1.phase ? $0.at > $1.at : $0.phase == .waiting
+        }
+    }
+    public func row(_ key: Key) -> Row? { sessions[key] }
+    public mutating func remove(_ source: Source) {
+        sessions = sessions.filter { $0.key.source != source }
+        closed = closed.filter { $0.key.source != source }
+    }
+
+    // Baselines are silent, including a cold start and the initial WebSocket snapshot.
+    // A fresh run id can represent a complete turn between two samples.
+    @discardableResult
+    public mutating func push(_ incoming: Signal, now: Date = Date()) -> Notice? {
+        var s = incoming
+        guard !s.key.session.isEmpty, s.key.session.utf8.count <= 2048, s.run.utf8.count <= 2048,
+            s.at.timeIntervalSince1970.isFinite
+        else { return nil }
+        if s.at.timeIntervalSince(now) > 30 { s.at = now }
+        let old = sessions[s.key]
+        if s.namesOnly {
+            // A late title can arrive while a newer hook is waiting, or after a
+            // completion. It must never change status, timestamps or deduplication.
+            guard var row = old, s.run.isEmpty || s.run == row.signal.run else { return nil }
+            if let name = s.conversation { row.signal.conversation = name }
+            if !s.label.isEmpty { row.signal.label = s.label }
+            sessions[s.key] = row
+            return nil
+        }
+        if let old {
+            if s.at < old.at.addingTimeInterval(-0.05) && s.phase != .idle { return nil }
+            if s.label.isEmpty { s.label = old.label }
+            if s.conversation == nil { s.conversation = old.signal.conversation }
+            if s.run.isEmpty && (old.phase.active || s.phase.terminal) { s.run = old.signal.run }
+        }
+        if s.phase == .idle {
+            sessions.removeValue(forKey: s.key)
+            return nil
+        }
+        let closedRun = !s.run.isEmpty && closed[s.key]?.ids.contains(s.run) == true
+        if closedRun && (s.phase.active || old?.phase.active == true || old?.signal.run != s.run) { return nil }
+        let newRun = old.map { !s.run.isEmpty && !$0.signal.run.isEmpty && $0.signal.run != s.run } ?? false
+        if let old, old.phase.terminal, s.phase.terminal, !newRun {
+            // A generic "done" must never erase a specific failure or turn a cancellation into success.
+            if old.phase == .cancelled || old.phase == .failed || s.phase == .ended { return nil }
+        }
+        if let old, old.phase == s.phase, !newRun {
+            if s.detail.isEmpty { s.detail = old.signal.detail }
+            if s.at >= old.at { sessions[s.key] = Row(signal: s, serial: old.serial) }
+            return nil
+        }
+        generation &+= 1
+        let current = Row(signal: s, serial: generation)
+        sessions[s.key] = current
+        if s.phase.terminal && !s.run.isEmpty && !closedRun {
+            var previous = closed[s.key]?.ids ?? []
+            previous.append(s.run)
+            closed[s.key] = Closure(ids: Array(previous.suffix(8)), at: now)
+            if closed.count > 4096, let oldest = closed.min(by: { $0.value.at < $1.value.at })?.key {
+                closed.removeValue(forKey: oldest)
+            }
+        }
+        // Two transports can describe one ending, e.g. an Orca CLI 'done' and a plugin 'success'.
+        let alreadyClosed = old?.phase.terminal == true && !newRun && s.phase.terminal
+        guard s.phase.attention, !s.baseline, !closedRun, !alreadyClosed else { return nil }
+        return Notice(current, at: now)
+    }
+    public mutating func trim(now: Date = Date()) {
+        let stale = sessions.compactMap { pair -> Key? in
+            let age = now.timeIntervalSince(pair.value.at)
+            if pair.value.phase.terminal && age > 86400 { return pair.key }
+            if pair.value.phase.active && age > 36 * 3600 { return pair.key }
+            return nil
+        }
+        for key in stale {
+            sessions.removeValue(forKey: key)
+        }
+        closed = closed.filter { now.timeIntervalSince($0.value.at) < 86400 }
+    }
+}
+
+public enum LinkState: Equatable, Sendable {
+    case offline, ready, active, warning, disabled
+}
+
+public struct FeedInfo: Equatable, Sendable {
+    public let state: LinkState
+    public let note: String
+    public init(_ state: LinkState, _ note: String) {
+        self.state = state
+        self.note = note
+    }
+}
+
+public typealias Object = [String: Any]
+public func json(_ blob: Data) -> Object? {
+    (try? JSONSerialization.jsonObject(with: blob, options: [.fragmentsAllowed])) as? Object
+}
+public func shortLabel(_ value: String?) -> String {
+    guard let value else { return "" }
+    let clean = value.unicodeScalars.prefix(512).map { scalar -> String in
+        if scalar.properties.isBidiControl || scalar.properties.isNoncharacterCodePoint { return "" }
+        if scalar.properties.generalCategory == .control { return " " }
+        return String(scalar)
+    }.joined()
+    let parts = clean.components(separatedBy: .whitespacesAndNewlines).filter { !$0.isEmpty }
+    return String(parts.joined(separator: " ").prefix(48))
+}
+public func basename(_ path: String?) -> String {
+    guard let p = path, !p.isEmpty else { return "" }
+    return shortLabel(URL(fileURLWithPath: p).lastPathComponent)
+}
+public func eventDate(_ value: Any?, fallback: Date = Date()) -> Date {
+    if let ms = value as? NSNumber {
+        let raw = ms.doubleValue
+        let seconds = raw > 1e11 ? raw / 1000 : raw
+        guard seconds.isFinite, (0...32_503_680_000).contains(seconds) else { return fallback }
+        return Date(timeIntervalSince1970: seconds)
+    }
+    guard let value = value as? String, value.utf8.count < 128 else { return fallback }
+    let iso = ISO8601DateFormatter()
+    iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    if let date = iso.date(from: value) { return date }
+    iso.formatOptions = [.withInternetDateTime]
+    return iso.date(from: value) ?? fallback
+}
