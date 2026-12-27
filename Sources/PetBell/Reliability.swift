@@ -6,7 +6,7 @@ import UserNotifications
 
 extension PetModel {
     static var version: String {
-        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.3.4"
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.3.5"
     }
 
     func setPanelVisible(_ visible: Bool) {
@@ -273,6 +273,7 @@ extension PetModel {
             var text = src.name + " " + state.caption
             if src == .codex || src == .claude { text += " · 权限钩子" + hook }
             if src == .orca { text += orcaPush ? " · 已收到插件事件" : " · CLI" }
+            if src == .alma { text += " · 本机 WebSocket" }
             if src == .t3 { text += useWS ? " · 优先实时" : " · 仅数据库" }
             text += lastEvent[src] == nil ? " · 本次未收到事件" : " · 本次收到过事件"
             lines.append(text)

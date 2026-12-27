@@ -53,6 +53,7 @@ extension Source {
         case .t3: return "terminal"
         case .codex: return "chevron.left.forwardslash.chevron.right"
         case .orca: return "water.waves"
+        case .alma: return "bubble.left.and.bubble.right"
         case .openDesign: return "pencil.and.outline"
         case .claude: return "sun.max.fill"
         }
@@ -62,6 +63,7 @@ extension Source {
         case .t3: return .dynamic(0xa03b82, 0xff9bce)
         case .codex: return .ocean
         case .orca: return .dynamic(0x047ca7, 0x62d8ff)
+        case .alma: return .dynamic(0x6144bc, 0xc4afff)
         case .openDesign: return .dynamic(0x6852bb, 0xc4acff)
         case .claude: return .dynamic(0xbf5c2a, 0xffa373)
         }

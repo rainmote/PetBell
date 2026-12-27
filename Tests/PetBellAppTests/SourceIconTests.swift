@@ -20,6 +20,7 @@ final class SourceIconTests: XCTestCase {
     func testAppMappingKeepsClaudeCLISeparateFromItsTerminal() {
         XCTAssertEqual(Source.t3.iconBundleIDs, ["com.t3tools.t3code", "com.t3tools.t3code.nightly"])
         XCTAssertEqual(Source.orca.iconBundleIDs.first, "com.stablyai.orca")
+        XCTAssertEqual(Source.alma.iconBundleIDs, ["com.yetone.alma"])
         XCTAssertEqual(Source.codex.iconBundleIDs.first, "com.openai.codex")
         XCTAssertEqual(Source.openDesign.iconBundleIDs.first, "io.open-design.desktop")
         for source in Source.allCases where source != .claude {

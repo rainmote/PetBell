@@ -18,6 +18,13 @@ public enum LocalLink {
             else { return nil }
             let id = key.session.replacingOccurrences(of: ":", with: "%3A")
             return URL(string: "t3code://threads/" + environment.uuidString.lowercased() + "/" + id)
+        case .alma:
+            guard key.session.hasPrefix("thread/") else { return nil }
+            let id = key.session.dropFirst("thread/".count)
+            guard !id.isEmpty, id.utf8.count <= 240,
+                id.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_") })
+            else { return nil }
+            return URL(string: "alma://thread/" + id)
         case .orca, .claude, .openDesign: return nil
         }
     }

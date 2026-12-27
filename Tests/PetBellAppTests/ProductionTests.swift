@@ -99,6 +99,27 @@ final class ProductionTests: XCTestCase {
         XCTAssertNil(m.balloon)
     }
 
+    @MainActor func testAlmaClaimsEarlyHookAndLaterJournalOnlyForTheSameProvider() async throws {
+        let m = make()
+        defer { m.stop() }
+        let codex = Key(.codex, "managed")
+        m.accept([Signal(.codex, "managed", .waiting)])
+        m.takeAlma([Signal(.alma, "pane/1", .waiting, run: "r")], owned: [codex], generation: 0)
+        m.accept([Signal(.codex, "managed", .completed), Signal(.claude, "managed", .working)])
+        try await Task.sleep(for: .milliseconds(610))
+        XCTAssertEqual(m.waiting.map(\.source), [.alma])
+        XCTAssertEqual(m.running.filter { $0.phase == .working }.map(\.source), [.claude])
+        XCTAssertEqual(m.recent.map(\.row.source), [.alma])
+        XCTAssertEqual(m.balloon?.source, .alma)
+        XCTAssertEqual(m.balloon?.iconSources, [.alma])
+        m.takeAlma([Signal(.alma, "pane/1", .completed, run: "r")], owned: [codex], generation: 0)
+        m.accept([Signal(.codex, "managed", .waiting)])
+        try await Task.sleep(for: .milliseconds(620))
+        XCTAssertEqual(m.recent.map(\.row.source), [.alma, .alma])
+        XCTAssertEqual(m.recent.first?.row.phase, .completed)
+        XCTAssertTrue(m.waiting.isEmpty)
+    }
+
     @MainActor func testDiagnosticDataIsAllowListed() {
         let m = make()
         defer { m.stop() }

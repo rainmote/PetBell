@@ -54,10 +54,11 @@ final class T3DatabaseTests: XCTestCase {
         try execute(
             """
             INSERT INTO orchestration_v2_projection_runtime_requests
-                VALUES ('t', 'user_input', 'pending', NULL, '{"blocking":false}');
+                VALUES ('t', 'user_input', 'pending', NULL, '{"blocking":false,"id":"same-request"}');
             """)
         let asked = try current()
         XCTAssertEqual(asked.phase, .waiting)
+        XCTAssertEqual(asked.requestID, "same-request")
         XCTAssertEqual(asked.detail, "等你回答")
         try execute(
             """

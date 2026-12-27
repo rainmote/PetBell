@@ -4,6 +4,94 @@ import XCTest
 @testable import PetBell
 
 final class ReminderTests: XCTestCase {
+    func testBalloonDurationPreferencesRoundTrip() throws {
+        let name = "io.petbell.tests.durations." + UUID().uuidString
+        let prefs = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { prefs.removePersistentDomain(forName: name) }
+        var settings = BalloonDurations(defaults: prefs)
+        XCTAssertEqual(settings.approval, 0)
+        XCTAssertEqual(settings.completion, 180)
+        settings.approval = 27
+        settings.completion = 0
+        settings.save(to: prefs)
+        XCTAssertEqual(BalloonDurations(defaults: prefs), settings)
+        prefs.set(-1, forKey: "approvalBalloonSeconds")
+        prefs.set(86_401, forKey: "completionBalloonSeconds")
+        XCTAssertEqual(BalloonDurations(defaults: prefs), BalloonDurations())
+    }
+
+    @MainActor func testResultExpiresWithoutDisplacingApproval() async throws {
+        let m = model()
+        defer { m.stop() }
+        m.durations = BalloonDurations()
+        m.durations.completion = 1
+        m.accept([Signal(.alma, "a", .waiting, baseline: true)])
+        let wait = try XCTUnwrap(m.balloon)
+        m.announce(Row(signal: Signal(.codex, "b", .completed), serial: 1))
+        XCTAssertEqual(m.balloons.map(\.phase), [.waiting, .completed])
+        XCTAssertEqual(BalloonView.size(for: m.balloons).height, 172)
+        try await Task.sleep(for: .milliseconds(1150))
+        XCTAssertEqual(m.balloons.map(\.id), [wait.id])
+        m.accept([Signal(.alma, "a", .working)])
+        XCTAssertTrue(m.balloons.isEmpty)
+    }
+
+    @MainActor func testTimedWaitDoesNotReopenOrMarkRead() async throws {
+        let m = model()
+        defer { m.stop() }
+        m.durations.approval = 1
+        m.durations.completion = 0
+        m.accept([Signal(.codex, "a", .waiting, run: "r")])
+        try await Task.sleep(for: .milliseconds(260))
+        let id = try XCTUnwrap(m.balloon?.noticeID)
+        m.announce(Row(signal: Signal(.orca, "b", .ended), serial: 2))
+        try await Task.sleep(for: .milliseconds(1050))
+        m.accept([Signal(.t3, "other", .working)])
+        XCTAssertEqual(m.balloons.map(\.phase), [.ended])
+        XCTAssertEqual(m.waiting.count, 1)
+        XCTAssertTrue(m.unread.contains(id))
+        m.hideCurrent()
+        XCTAssertNil(m.balloon)
+        m.accept([Signal(.codex, "a", .working), Signal(.codex, "a", .waiting, run: "second", baseline: true)])
+        XCTAssertEqual(m.balloon?.phase, .waiting)
+    }
+
+    @MainActor func testChangingSettingsUsesOriginalDisplayTimeAndCancelsTimers() async throws {
+        let m = model()
+        defer { m.stop() }
+        m.durations = BalloonDurations()
+        m.durations.approval = 1
+        m.accept([Signal(.claude, "a", .waiting, baseline: true)])
+        m.announce(Row(signal: Signal(.orca, "b", .failed), serial: 1))
+        m.durations.approval = 0
+        try await Task.sleep(for: .milliseconds(1120))
+        XCTAssertEqual(m.balloons.count, 2)
+        m.durations.completion = 1
+        try await Task.sleep(for: .milliseconds(90))
+        XCTAssertEqual(m.balloons.map(\.phase), [.waiting])
+        m.durations.approval = 1
+        try await Task.sleep(for: .milliseconds(90))
+        XCTAssertTrue(m.balloons.isEmpty)
+    }
+
+    @MainActor func testDismissingNonLatestBalloonKeepsOtherTimerAndRoute() throws {
+        let m = model()
+        defer { m.stop() }
+        m.accept([Signal(.t3, "approval", .waiting, baseline: true)])
+        let approval = try XCTUnwrap(m.balloon)
+        m.announce(Row(signal: Signal(.orca, "done", .completed), serial: 1))
+        let result = try XCTUnwrap(m.balloon)
+        m.hide(approval, ack: true)
+        XCTAssertEqual(m.balloons.map(\.id), [result.id])
+        XCTAssertEqual(m.waiting.count, 1)
+        m.accept([Signal(.codex, "ask", .waiting, baseline: true)])
+        XCTAssertEqual(m.balloons.count, 2)
+        m.finishAlerts = false
+        XCTAssertEqual(m.balloons.map(\.target), [Key(.codex, "ask")])
+        m.quiet = true
+        XCTAssertTrue(m.balloons.isEmpty)
+    }
+
     @MainActor private func model() -> PetModel {
         let m = PetModel(preview: true)
         m.sounds = false

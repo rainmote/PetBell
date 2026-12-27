@@ -137,10 +137,10 @@ public enum OpenDesignDatabase {
             sql += """
 
                 UNION ALL
-                SELECT '\(prefix)/'||j.id, substr(p.name,1,200), j.status, \(stamp), j.\(finish), NULL,NULL,0,0,NULL,\(jobTitle)
+                SELECT '\(prefix)/'||j.id, substr(p.name,1,200), j.status, \(stamp), j.\(finish), NULL,NULL,0,0,j.\(field),\(jobTitle)
                 FROM \(name) j JOIN projects p ON p.id=j.project_id \(join)
                 WHERE COALESCE(j.\(finish),\(stamp)) >= ?1
-                  AND (j.\(field) IS NULL OR NOT EXISTS(
+                  AND (NULLIF(j.\(field),'') IS NULL OR NOT EXISTS(
                       SELECT 1 FROM messages m WHERE m.role='assistant' AND \(run)=j.\(field)))
                 """
         }
@@ -162,10 +162,11 @@ public enum OpenDesignDatabase {
         let start = sqlite3_column_int64(st, 3)
         var end = sqlite3_column_int64(st, 4)
         let runID = value(st, 9)
-        if [
-            "queued", "starting", "pending", "running", "in_progress", "working", "preparing", "retrying",
-            "resuming",
-        ].contains(state),
+        if key.hasPrefix("chat/"),
+            [
+                "queued", "starting", "pending", "running", "in_progress", "working", "preparing", "retrying",
+                "resuming",
+            ].contains(state),
             let url = DesignRunStamp.url(runID, near: db)
         {
             watch.append(url)
@@ -223,41 +224,20 @@ public enum OpenDesignDatabase {
         let at = Date(timeIntervalSince1970: Double(raw) / 1000)
         guard at.timeIntervalSince(now) <= 30 else { return nil }
         if phase.terminal && now.timeIntervalSince(at) > 3660 { return nil }
-        return Signal(
+        var signal = Signal(
             .openDesign, key, phase, run: key, label: label, conversation: value(st, 10),
             at: min(at, now), detail: detail)
+        if !runID.isEmpty { signal.designRunID = runID }
+        return signal
     }
 
     public static func read(_ url: URL, now: Date = Date()) -> [Signal]? {
         snapshot(url, now: now)?.signals
     }
     fileprivate static func snapshot(_ url: URL, now: Date) -> (signals: [Signal], watch: [URL])? {
-        guard url.isFileURL, (url.host ?? "").isEmpty,
-            let (handle, _) = LocalFile.regular(url)
-        else { return nil }
-        try? handle.close()
-        var ref: OpaquePointer?
-        defer { if let ref { sqlite3_close(ref) } }
-        let fm = FileManager.default
-        let journal = fm.fileExists(atPath: url.path + "-wal") || fm.fileExists(atPath: url.path + "-journal")
-        // Foundation may normalize /private/var back to /var. Use the canonical parent for
-        // SQLite's NOFOLLOW mode, keeping the leaf itself protected against substitution.
-        guard let parent = realpath(url.deletingLastPathComponent().path, nil) else { return nil }
-        defer { free(parent) }
-        let resolved = URL(fileURLWithPath: String(cString: parent), isDirectory: true).appendingPathComponent(
-            url.lastPathComponent)
-        let uri = resolved.absoluteString + (journal ? "?mode=ro" : "?mode=ro&immutable=1")
-        guard
-            sqlite3_open_v2(
-                uri, &ref, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI | SQLITE_OPEN_NOMUTEX | SQLITE_OPEN_NOFOLLOW, nil
-            ) == SQLITE_OK,
-            let db = ref, sqlite3_db_readonly(db, "main") == 1
-        else { return nil }
-        sqlite3_busy_timeout(db, 75)
-        guard
-            sqlite3_exec(db, "PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; BEGIN", nil, nil, nil) == SQLITE_OK,
-            let sql = query(db)
-        else { return nil }
+        guard let db = LocalFile.readOnlyDatabase(url) else { return nil }
+        defer { sqlite3_close(db) }
+        guard let sql = query(db) else { return nil }
         var statement: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK, let st = statement else { return nil }
         defer { sqlite3_finalize(st) }
@@ -276,11 +256,33 @@ public enum OpenDesignDatabase {
 /// Reconcile snapshots by logical task, including questions that vanish after a user reply.
 public struct OpenDesignTracker: Sendable {
     private var previous = [Key: Signal]()
+    private var aliases = [Key: Key]()
     private var began: Date?
     public init() {}
     public mutating func batch(_ rows: [Signal], now: Date = Date()) -> [Signal] {
         var current = [Key: Signal]()
-        for row in rows where row.source == .openDesign { current[row.key] = row }
+        // A routine and a media job may precede the chat row for the same run.
+        // Keep the first published identity even when the chat later gains a
+        // strategy execution ID and continues with another run.
+        var owners = [String: Key]()
+        for item in previous.values {
+            if let id = item.designRunID { owners[id] = item.key }
+        }
+        var nextAliases = [Key: Key]()
+        var ranks = [Key: Int]()
+        for var row in rows where row.source == .openDesign {
+            let original = row.key
+            let rank = original.session.hasPrefix("chat/") ? 2 : original.session.hasPrefix("routine/") ? 1 : 0
+            let owner = row.designRunID.flatMap { owners[$0] } ?? aliases[original] ?? original
+            if let id = row.designRunID { owners[id] = owner }
+            if owner != original { nextAliases[original] = owner }
+            guard rank >= (ranks[owner] ?? 0) else { continue }
+            ranks[owner] = rank
+            row.key = owner
+            if owner != original { row.run = owner.session }
+            current[owner] = row
+        }
+        aliases = nextAliases
         var events = [Signal]()
         for (key, old) in previous where old.phase.active && current[key] == nil {
             events.append(Signal(.openDesign, key.session, .idle, at: now, baseline: true))

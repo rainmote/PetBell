@@ -3,6 +3,56 @@ import SwiftUI
 
 extension Notification.Name { static let petBellPanelDismissed = Notification.Name("PetBell.PanelDismissed") }
 
+private struct BalloonDurationRow: View {
+    let title: String
+    let icon: String
+    let tint: Color
+    @Binding var seconds: Int
+    @State private var draft: String?
+    @FocusState private var editing: Bool
+
+    private var summary: String {
+        if seconds == 0 { return "常驻" }
+        if seconds.isMultiple(of: 3600) { return "\(seconds / 3600) 小时" }
+        if seconds.isMultiple(of: 60) { return "\(seconds / 60) 分钟" }
+        return ""
+    }
+    private func commit() {
+        if let draft, let value = Int(draft.trimmingCharacters(in: .whitespacesAndNewlines)),
+            BalloonDurations.range.contains(value)
+        {
+            seconds = value
+        }
+        draft = nil
+    }
+    var body: some View {
+        HStack(spacing: 7) {
+            Image(systemName: icon).foregroundStyle(tint).frame(width: 17)
+            Text(title).fontWeight(.medium)
+            Spacer()
+            Text(summary).font(.system(size: 11.5)).foregroundStyle(Color.mutedInk)
+            TextField(title, text: Binding(get: { draft ?? String(seconds) }, set: { draft = $0 }))
+                .labelsHidden().textFieldStyle(.roundedBorder).multilineTextAlignment(.trailing)
+                .monospacedDigit().frame(width: 61).focused($editing)
+                .accessibilityLabel(title + "气泡秒数")
+                .help("输入 0 到 86400 之间的整数，按回车保存")
+                .onSubmit {
+                    commit()
+                    editing = false
+                }
+                .onChange(of: editing) { _, active in if !active { commit() } }
+                .onChange(of: seconds) { _, _ in draft = nil }
+                .onDisappear { commit() }
+                .onReceive(NotificationCenter.default.publisher(for: .petBellPanelDismissed)) { _ in
+                    commit()
+                    editing = false
+                }
+            Text("秒").foregroundStyle(Color.mutedInk)
+            Stepper(title + "气泡秒数", value: $seconds, in: BalloonDurations.range).labelsHidden()
+        }.frame(height: 30)
+    }
+}
+
 struct ControlPanel: View {
     static let size = NSSize(width: 358, height: 604)
     @ObservedObject var model: PetModel
@@ -290,6 +340,23 @@ struct ControlPanel: View {
                 Spacer()
                 Button("角色库…") { model.openRoles?() }.buttonStyle(ChipButtonStyle())
             }
+        }.font(.system(size: 12.5)).padding(.vertical, 10).padding(.horizontal, 13).modifier(Tile())
+        VStack(alignment: .leading, spacing: 5) {
+            HStack {
+                Text("气泡停留时间").fontWeight(.semibold)
+                Spacer()
+                Button("恢复默认") { model.durations = BalloonDurations() }
+                    .buttonStyle(ChipButtonStyle())
+                    .help("审批与提问常驻，完成与出错显示 3 分钟")
+            }
+            BalloonDurationRow(
+                title: "审批与提问", icon: "hand.raised", tint: .honey, seconds: $model.durations.approval)
+            Divider()
+            BalloonDurationRow(
+                title: "完成与出错", icon: "checkmark.circle", tint: .tealShade, seconds: $model.durations.completion)
+            Text("设为 0 秒可常驻。审批或提问处理后自动收起。")
+                .font(.system(size: 11.5)).foregroundStyle(Color.mutedInk).fixedSize(
+                    horizontal: false, vertical: true)
         }.font(.system(size: 12.5)).padding(.vertical, 10).padding(.horizontal, 13).modifier(Tile())
         VStack(spacing: 0) {
             switchRow("悬停查看任务", icon: "cursorarrow.rays", value: $model.hoverEnabled)

@@ -172,11 +172,12 @@
                 model.toggle(.orca, false)
                 model.toggle(.claude, false)
                 model.toggle(.codex, false)
-                XCTAssertEqual(model.activeFeedSources, [.openDesign, .t3])
+                XCTAssertEqual(model.activeFeedSources, [.openDesign, .t3, .alma])
                 XCTAssertFalse(model.checkingInbox)
                 await Task.yield()
                 model.toggle(.t3, false)
                 model.toggle(.openDesign, false)
+                model.toggle(.alma, false)
                 XCTAssertTrue(model.activeFeedSources.isEmpty)
                 XCTAssertNil(model.t3Feed)
             }

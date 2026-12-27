@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 // The inbox holds only a small, short-lived status record, never the original hook.
@@ -9,6 +10,11 @@ public struct BridgeEvent: Codable, Sendable {
     public var outcome: String?
     public var run: String?
     public var label: String?
+    private var requestTag: String?
+    static func tag(_ id: String?) -> String? {
+        guard let id, !id.isEmpty, id.utf8.count <= 1024 else { return nil }
+        return Data(SHA256.hash(data: Data(id.utf8)).prefix(16)).base64EncodedString()
+    }
     public init(
         _ source: Source, key: String, state: String, at: Date = Date(), outcome: String? = nil,
         run: String? = nil, label: String? = nil
@@ -32,19 +38,44 @@ public struct BridgeEvent: Codable, Sendable {
             return Signal(.orca, key, phase, at: stamp)
         }
         guard [.codex, .claude].contains(source), state == "waiting" else { return nil }
-        return Signal(source, key, .waiting, run: run ?? "", label: shortLabel(label), at: stamp, detail: "需要授权")
+        var signal = Signal(
+            source, key, .waiting, run: run ?? "", label: shortLabel(label), at: stamp, detail: "需要授权")
+        signal.requestID = requestTag
+        return signal
     }
     public static func permission(_ source: Source, raw: Object, environment: [String: String]) -> BridgeEvent? {
         guard [.codex, .claude].contains(source), let id = raw["session_id"] as? String,
             raw["hook_event_name"] as? String == "PermissionRequest", raw["agent_id"] as? String == nil
         else { return nil }
-        for name in ["ORCA_TERMINAL_HANDLE", "ORCA_PANE_KEY", "T3CODE_THREAD_ID", "T3CODE_RUN_ID"] {
+        for name in [
+            "ORCA_TERMINAL_HANDLE", "ORCA_PANE_KEY", "ORCA_AGENT_SESSION_ID",
+            "T3CODE_THREAD_ID", "T3CODE_RUN_ID", "OPEN_DESIGN_RUN_ID", "OPEN_DESIGN_SESSION_ID",
+            "ALMA_THREAD_ID", "ALMA_TURN_FILE",
+        ] {
             if let v = environment[name], !v.isEmpty { return nil }
         }
-        if Transcript.managed(environment["CLAUDE_CODE_ENTRYPOINT"]) { return nil }
-        return BridgeEvent(
+        if ["1", "true"].contains(environment["ORCA_STRUCTURED_SESSION"]?.lowercased() ?? "")
+            || (environment["OD_PROJECT_ID"]?.isEmpty == false && environment["OD_DAEMON_URL"]?.isEmpty == false)
+        {
+            return nil
+        }
+        if ["HERDR_PANE_ID", "HC_TERMINAL_ID"].contains(where: { environment[$0]?.isEmpty == false }),
+            AlmaHost.find(Home()) != nil
+        {
+            return nil
+        }
+        if Transcript.managed(environment["CLAUDE_CODE_ENTRYPOINT"])
+            || Transcript.managed(environment["CODEX_INTERNAL_ORIGINATOR_OVERRIDE"])
+            || Transcript.managed(raw["entrypoint"] as? String)
+            || Transcript.managed(raw["originator"] as? String)
+        {
+            return nil
+        }
+        var event = BridgeEvent(
             source, key: id, state: "waiting", run: raw["turn_id"] as? String,
             label: basename(raw["cwd"] as? String))
+        event.requestTag = tag(raw["call_id"] as? String ?? raw["tool_use_id"] as? String)
+        return event
     }
     public func enqueue(home: Home) throws {
         let stamp = home.inbox.appendingPathComponent(".listening")

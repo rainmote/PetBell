@@ -56,9 +56,11 @@ public struct T3Tracker {
         }
         let time = phase.terminal ? eventDate(t["latestRunCompletedAt"], fallback: now) : now
         let detail = asksUser ? "等你回答" : ""
-        return Signal(
+        var signal = Signal(
             .t3, key, phase, run: run, label: label, conversation: t["title"] as? String,
             at: time, baseline: baseline, detail: detail)
+        signal.requestID = req?["id"] as? String ?? req?["requestId"] as? String
+        return signal
     }
     public mutating func consume(_ msg: Object, at now: Date = Date()) -> [Signal] {
         switch msg["kind"] as? String {
@@ -128,9 +130,13 @@ public enum T3Database {
                 && has("projection_projects", "project_id") && has("projection_projects", "title")
             ? "(SELECT substr(p.title,1,200) FROM projection_projects p WHERE p.project_id=t.project_id LIMIT 1)"
             : "NULL"
+        let requestID =
+            has("orchestration_v2_projection_runtime_requests", "runtime_request_id")
+            ? "q.runtime_request_id" : "NULL"
         let sql = """
             SELECT t.thread_id, t.title, r.run_id, r.status, r.completed_at,
-                (SELECT kind FROM orchestration_v2_projection_runtime_requests q
+                (SELECT json_object('kind',q.kind,'id',coalesce(json_extract(q.payload_json,'$.id'),\(requestID)))
+                 FROM orchestration_v2_projection_runtime_requests q
                  WHERE q.thread_id=t.thread_id AND q.resolved_at IS NULL
                  AND q.status IN ('pending','open','requested','waiting','active')
                  AND (q.kind='user_input' OR coalesce(json_extract(q.payload_json, '$.blocking'), 1) != 0)
@@ -168,7 +174,7 @@ public enum T3Database {
             row["latestRunQuiet"] = sqlite3_column_int(cursor, 8) != 0
             if let name = text(9) { row["projectTitle"] = name }
             if let timestamp = text(4) { row["latestRunCompletedAt"] = timestamp }
-            if let pending = text(5) { row["pendingRuntimeRequest"] = ["kind": pending] }
+            if let pending = text(5) { row["pendingRuntimeRequest"] = json(Data(pending.utf8)) }
             if var s = T3Tracker.decode(row, baseline: baseline, at: now) {
                 if s.phase.terminal && now.timeIntervalSince(s.at) > 15 { s.baseline = true }
                 result.append(s)

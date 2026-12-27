@@ -8,6 +8,7 @@ extension Source {
         switch self {
         case .t3: return ["com.t3tools.t3code", "com.t3tools.t3code.nightly"]
         case .orca: return ["com.stablyai.orca"]
+        case .alma: return ["com.yetone.alma"]
         case .openDesign: return ["io.open-design.desktop"]
         case .codex: return ["com.openai.codex", "com.openai.chat"]
         case .claude: return ["com.anthropic.claudefordesktop"]

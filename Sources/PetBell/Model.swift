@@ -6,6 +6,7 @@ import UserNotifications
 
 struct Balloon: Identifiable {
     var id = UUID()
+    var shownAt = ContinuousClock.now
     var title: String
     var sub: String
     var phase: Phase
@@ -19,6 +20,27 @@ struct Balloon: Identifiable {
     var project: String? = nil
     var iconSources: [Source] { source.map { [$0] } ?? representedSources }
     var size: NSSize { project == nil ? NSSize(width: 273, height: 94) : NSSize(width: 324, height: 108) }
+}
+
+struct BalloonDurations: Equatable {
+    static let range = 0...86_400
+    var approval = 0
+    var completion = 180
+
+    init() {}
+    init(defaults: UserDefaults) {
+        if let value = defaults.object(forKey: "approvalBalloonSeconds") as? Int, Self.range.contains(value) {
+            approval = value
+        }
+        if let value = defaults.object(forKey: "completionBalloonSeconds") as? Int, Self.range.contains(value) {
+            completion = value
+        }
+    }
+    func save(to defaults: UserDefaults) {
+        defaults.set(approval, forKey: "approvalBalloonSeconds")
+        defaults.set(completion, forKey: "completionBalloonSeconds")
+    }
+    func seconds(for phase: Phase) -> Int { phase == .waiting ? approval : completion }
 }
 
 /// One privacy decision for every view, tooltip, VoiceOver label and notification.
@@ -90,7 +112,18 @@ final class PetModel: ObservableObject {
     @Published var hoverEnabled: Bool { didSet { save("hoverTasks", hoverEnabled) } }
     var showActivity: (() -> Void)?
     var hideGlance: (() -> Void)?
-    @Published var balloon: Balloon?
+    // One slot for the current question and one for the latest result or burst.
+    // Showing a result never covers an approval or restarts its deadline.
+    @Published private(set) var balloons = [Balloon]()
+    var balloon: Balloon? { balloons.last }
+    @Published var durations: BalloonDurations {
+        didSet {
+            if !preview { durations.save(to: defaults) }
+            for b in balloons where oldValue.seconds(for: b.phase) != durations.seconds(for: b.phase) {
+                scheduleDismissal(b)
+            }
+        }
+    }
     @Published var hooks: Set<Source> = []
     @Published var systemNote = ""
     @Published var orcaPush = false
@@ -119,7 +152,7 @@ final class PetModel: ObservableObject {
         didSet {
             save("quiet", quiet)
             if quiet {
-                hideCurrent()
+                removeBalloons { _ in true }
             } else {
                 scheduledWake?.cancel()
                 scheduledWake = nil
@@ -133,13 +166,15 @@ final class PetModel: ObservableObject {
     @Published var confirmAlerts: Bool {
         didSet {
             save("confirmAlerts", confirmAlerts)
-            if !confirmAlerts && balloon?.phase == .waiting { hideCurrent() } else { restoreWait() }
+            if !confirmAlerts { removeBalloons { $0.phase == .waiting } } else { restoreWait() }
+            layout?()
         }
     }
     @Published var finishAlerts: Bool {
         didSet {
             save("finishAlerts", finishAlerts)
-            if !finishAlerts && balloon?.phase.terminal == true { hideCurrent() }
+            if !finishAlerts { removeBalloons { $0.phase.terminal } }
+            layout?()
         }
     }
     @Published var useWS: Bool {
@@ -161,7 +196,7 @@ final class PetModel: ObservableObject {
     private var ledger = Ledger()
     private var acknowledged = [Key: Int]()
     private var delayed = [Key: Task<Void, Never>]()
-    private var later: Task<Void, Never>?
+    private var dismissals = [UUID: Task<Void, Never>]()
     private var transient = 0
     private var listeningSince = [Source: Date]()
     private var lastSound = Date.distantPast
@@ -179,6 +214,8 @@ final class PetModel: ObservableObject {
     private var overridePose: PetPose?
     private var lastPoseChange = Date()
     private var t3Generation = 0
+    private var almaGeneration = 0
+    private var almaOwned = Set<Key>()
     private var pluginHeard = Date.distantPast
     private var orcaLookup: Task<Void, Never>?
 
@@ -216,6 +253,7 @@ final class PetModel: ObservableObject {
         self.preview = preview
         let p = preview ? UserDefaults(suiteName: "app.petbell.preview")! : .standard
         defaults = p
+        durations = BalloonDurations(defaults: p)
         p.register(defaults: [
             "show": true, "hoverTasks": true, "height": 168.0, "sounds": true, "confirmAlerts": true,
             "finishAlerts": true,
@@ -299,7 +337,8 @@ final class PetModel: ObservableObject {
             lastHook.removeValue(forKey: src)
             ledger.remove(src)
             running = ledger.active
-            if balloon?.source == src { hideCurrent() }
+            removeBalloons { $0.source == src }
+            restoreWait()
             if burst.contains(where: { $0.row.source == src }) {
                 burst.removeAll { $0.row.source == src }
                 redrawBurst()
@@ -324,6 +363,7 @@ final class PetModel: ObservableObject {
         guard !events.isEmpty else { return }
         var changed = false
         for s in events where enabled.contains(s.source) {
+            if almaOwned.contains(s.key) && (s.phase != .idle || s.namesOnly) { continue }
             if s.source == .orca && s.phase.active && s.run.isEmpty {
                 if let prev = ledger.row(s.key), prev.phase.terminal, s.at < prev.at { continue }
             }
@@ -334,14 +374,16 @@ final class PetModel: ObservableObject {
             let renamed = old?.label != current?.label || old?.conversation != current?.conversation
             if renamed, old != nil, let current {
                 refreshNoticeNames(current)
-                if balloon?.target == current.id && balloon?.phase == current.phase { refreshBalloonNames() }
+                if balloons.contains(where: { $0.target == current.id && $0.phase == current.phase }) {
+                    refreshBalloonNames()
+                }
             }
             let detailChanged = old?.signal.detail != current?.signal.detail
             if old?.serial != current?.serial || renamed || detailChanged { changed = true }
             if detailChanged, let current, current.phase == .waiting,
-                balloon?.pinned == true, balloon?.target == current.id
+                let index = balloons.firstIndex(where: { $0.pinned && $0.target == current.id })
             {
-                balloon?.title = current.source.name + " · " + caption(current)
+                balloons[index].title = current.source.name + " · " + caption(current)
             }
             if old?.serial != current?.serial {
                 // Keep the original deadline only when refining the result of this same turn.
@@ -353,10 +395,8 @@ final class PetModel: ObservableObject {
                 } else {
                     delayed.removeValue(forKey: s.key)?.cancel()
                 }
-                if old?.phase == .waiting, current?.phase == .waiting, balloon?.target == s.key,
-                    balloon?.pinned == true
-                {
-                    balloon = nil
+                if old?.phase == .waiting, current?.phase == .waiting {
+                    removeBalloons { $0.target == s.key && $0.pinned }
                 }
                 if current?.phase != .waiting || old?.phase == .waiting {
                     acknowledged.removeValue(forKey: s.key)
@@ -369,13 +409,12 @@ final class PetModel: ObservableObject {
         if changed {
             running = ledger.active
             lastPoseChange = Date()
-            if let b = balloon, let key = b.target {
+            removeBalloons { b in
+                guard let key = b.target else { return false }
                 let phase = ledger.row(key)?.phase
-                if (b.pinned && phase != .waiting) || (!b.pinned && phase?.active == true) {
-                    hideCurrent()
-                }
+                return (b.pinned && phase != .waiting) || (!b.pinned && phase?.active == true)
             }
-            if balloon == nil && waiting.count > 0 { restoreWait() }
+            if !waiting.isEmpty { restoreWait() }
             layout?()
         }
     }
@@ -415,28 +454,29 @@ final class PetModel: ObservableObject {
         TaskNames(row, expanded: expanded, conversations: showConversationNames)
     }
     private func refreshBalloonNames() {
-        guard var current = balloon else { return }
-        if current.demo {
-            updateDemo(&current)
-            balloon = current
-            return
+        for index in balloons.indices {
+            var current = balloons[index]
+            if current.demo {
+                updateDemo(&current)
+            } else if let target = current.target {
+                // A reused pane may already be showing another session in the ledger.
+                let row =
+                    recent.first { $0.id == current.noticeID }?.row
+                    ?? burst.first { $0.id == current.noticeID }?.row ?? ledger.row(target)
+                let text = row.map { names($0) }
+                current.sub = text?.primary ?? "点这里返回应用"
+                current.project = text?.project
+            }
+            balloons[index] = current
         }
-        guard let target = current.target else { return }
-        // A reused pane may already be showing another session in the ledger.
-        let row =
-            recent.first { $0.id == current.noticeID }?.row
-            ?? burst.first { $0.id == current.noticeID }?.row ?? ledger.row(target)
-        let text = row.map { names($0) }
-        current.sub = text?.primary ?? "点这里返回应用"
-        current.project = text?.project
-        balloon = current
     }
     private func refreshNoticeNames(_ current: Row) {
         // A pane key can be reused for a different Orca session. Only update
         // that run. A thread rename in other sources applies across turns.
         func updated(_ note: Notice) -> Notice? {
             guard note.row.id == current.id,
-                current.source != .orca || note.row.signal.run == current.signal.run,
+                (current.source != .orca && !(current.source == .alma && current.id.session.hasPrefix("pane/")))
+                    || note.row.signal.run == current.signal.run,
                 note.row.label != current.label || note.row.conversation != current.conversation
             else { return nil }
             var row = note.row
@@ -474,14 +514,13 @@ final class PetModel: ObservableObject {
         var b = announcement(row)
         b.noticeID = noticeID
         if row.phase == .waiting {
-            burst.removeAll()
-            show(b, seconds: nil)
+            show(b)
         } else {
             let now = Date()
-            if balloon?.phase.terminal != true || balloon?.demo == true { burst.removeAll() }
+            if !balloons.contains(where: { $0.phase.terminal && !$0.demo }) { burst.removeAll() }
             burst.removeAll { now.timeIntervalSince($0.at) > 4 || $0.row.id == row.id }
             burst.append(Notice(row, at: now, id: noticeID ?? UUID()))
-            show(burst.count > 1 ? burstSummary() : b, seconds: waiting.isEmpty ? 8 : 4)
+            show(burst.count > 1 ? burstSummary() : b)
         }
         playSound(row.phase)
         if messages && !preview { sendNotification(b, row: row) }
@@ -505,9 +544,10 @@ final class PetModel: ObservableObject {
 
     // Keep the original dismissal deadline and never replay the sound or notification.
     private func redrawBurst() {
-        guard let shown = balloon, shown.phase.terminal, !shown.demo else { return }
+        guard let index = balloons.firstIndex(where: { $0.phase.terminal && !$0.demo }) else { return }
+        let shown = balloons[index]
         guard let item = burst.first else {
-            hideCurrent()
+            hide(shown)
             return
         }
         var replacement: Balloon
@@ -519,7 +559,8 @@ final class PetModel: ObservableObject {
             replacement.noticeID = item.id
         }
         replacement.id = shown.id
-        balloon = replacement
+        replacement.shownAt = shown.shownAt
+        balloons[index] = replacement
     }
 
     // The CLI can emit "done" before the plug-in learns its outcome. Once
@@ -565,39 +606,61 @@ final class PetModel: ObservableObject {
         pendingSound?.play()
         lastSound = Date()
     }
-    func show(_ b: Balloon, seconds: Double?) {
-        later?.cancel()
+    private func removeBalloons(where matches: (Balloon) -> Bool) {
+        for index in balloons.indices.reversed() where matches(balloons[index]) {
+            let removed = balloons.remove(at: index)
+            dismissals.removeValue(forKey: removed.id)?.cancel()
+        }
+    }
+    private func show(_ b: Balloon) {
+        removeBalloons { $0.demo || ($0.phase == .waiting) == (b.phase == .waiting) }
         lastPoseChange = Date()
-        balloon = b
+        balloons.append(b)
+        scheduleDismissal(b)
         layout?()
-        if let seconds {
-            later = Task { [weak self] in
-                try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
-                guard !Task.isCancelled, self?.balloon?.id == b.id else { return }
-                self?.hideCurrent()
+    }
+    private func scheduleDismissal(_ b: Balloon) {
+        dismissals.removeValue(forKey: b.id)?.cancel()
+        let seconds = durations.seconds(for: b.phase)
+        guard seconds > 0 else { return }
+        let deadline = b.shownAt.advanced(by: .seconds(seconds))
+        let id = b.id
+        dismissals[id] = Task { [weak self] in
+            try? await Task.sleep(until: deadline, tolerance: .milliseconds(50), clock: .continuous)
+            guard !Task.isCancelled, let self, let current = self.balloons.first(where: { $0.id == id }) else {
+                return
             }
+            // Suppress automatic restoration of just this wait. A timeout must
+            // not mark a notice read, answer a request or dismiss a system banner.
+            if current.pinned, let key = current.target {
+                self.acknowledged[key] = self.ledger.row(key)?.serial
+            }
+            self.hide(current)
         }
     }
     func restoreWait(includePending: Bool = false) {
-        guard balloon == nil, !quiet, confirmAlerts,
+        guard !balloons.contains(where: { $0.phase == .waiting }), !quiet, confirmAlerts,
             let row = waiting.first(where: {
                 acknowledged[$0.id] != $0.serial && (includePending || delayed[$0.id] == nil)
             })
         else { return }
         var restored = announcement(row)
         restored.noticeID = recent.first { $0.row.id == row.id && $0.row.serial == row.serial }?.id
-        show(restored, seconds: nil)
+        show(restored)
     }
     func hideCurrent(ack: Bool = false) {
-        if ack, let key = balloon?.target {
-            if balloon?.pinned == true {
+        if let balloon { hide(balloon, ack: ack) }
+    }
+    func hide(_ b: Balloon, ack: Bool = false) {
+        guard balloons.contains(where: { $0.id == b.id }) else { return }
+        if ack, let key = b.target {
+            if b.pinned {
                 acknowledged[key] = ledger.row(key)?.serial
                 removeWaitNotification(key)
             }
             markRead(key)
         }
-        later?.cancel()
-        balloon = nil
+        removeBalloons { $0.id == b.id }
         restoreWait()
         layout?()
     }
@@ -631,7 +694,7 @@ final class PetModel: ObservableObject {
             title: (sample?.name ?? "伴铃") + (phase == .waiting ? " · 需要确认（示例）" : " · 任务完成（示例）"),
             sub: "", phase: phase, demo: true, representedSources: sample.map { [$0] } ?? [])
         updateDemo(&demo)
-        show(demo, seconds: 6)
+        show(demo)
         playSound(phase)
         if messages && !preview, let balloon { sendNotification(balloon, row: nil) }
     }
@@ -657,10 +720,12 @@ final class PetModel: ObservableObject {
     }
     func returnTo(_ source: Source, target: Key? = nil, noticeID: UUID? = nil) {
         if let noticeID { markOpened(noticeID) }
-        if balloon?.source == source, let target, balloon?.target == target,
-            noticeID == nil || balloon?.noticeID == noticeID
+        if let target,
+            let b = balloons.first(where: {
+                $0.source == source && $0.target == target && (noticeID == nil || $0.noticeID == noticeID)
+            })
         {
-            hideCurrent(ack: true)
+            hide(b, ack: true)
         }
         if let target, noticeID == nil { markRead(target) }
         hideGlance?()
@@ -731,11 +796,13 @@ final class PetModel: ObservableObject {
         orcaFeed = nil
         stopInbox()
         t3Feed = nil
+        almaGeneration &+= 1
+        almaOwned.removeAll()
         historyIO.sync {}
         delayed.values.forEach { $0.cancel() }
         delayed.removeAll()
-        later?.cancel()
-        later = nil
+        dismissals.values.forEach { $0.cancel() }
+        dismissals.removeAll()
     }
 }
 
@@ -784,7 +851,9 @@ extension PetModel {
         ledger.trim()
         if !running.isEmpty { running = ledger.active }
         acknowledged = acknowledged.filter { ledger.row($0.key)?.phase == .waiting }
-        if let b = balloon, b.pinned, let k = b.target, ledger.row(k)?.phase != .waiting { hideCurrent() }
+        if let b = balloons.first(where: { $0.pinned }), let k = b.target, ledger.row(k)?.phase != .waiting {
+            hide(b)
+        }
         if orcaPush && Date().timeIntervalSince(pluginHeard) > 120 { orcaPush = false }
         layout?()
     }
@@ -804,6 +873,9 @@ extension PetModel {
                 orcaDelay = nil
                 orcaFeed = nil
             case .t3: t3Feed = nil
+            case .alma:
+                almaGeneration &+= 1
+                almaOwned.removeAll()
             case .openDesign: break
             }
             return
@@ -814,6 +886,7 @@ extension PetModel {
         case .openDesign: startOpenDesign()
         case .t3: startT3()
         case .orca: startOrca()
+        case .alma: startAlma()
         }
     }
     private func startJournal(_ source: Source) {
@@ -824,7 +897,8 @@ extension PetModel {
         feedTasks[source] = Task { [weak self] in
             for await change in monitor.changes {
                 guard !Task.isCancelled else { return }
-                let (events, link) = await observer.tick(discoverNew: change == .directory)
+                let (events, link) = await observer.tick(
+                    discoverNew: change == .directory, hosts: self?.enabled ?? [])
                 guard let self, !Task.isCancelled else { return }
                 self.info(source, link)
                 self.accept(events)
@@ -866,6 +940,36 @@ extension PetModel {
             await live.stop()
         }
     }
+    private func startAlma() {
+        almaGeneration &+= 1
+        let generation = almaGeneration
+        let feed = AlmaFeed(home) { [weak self] events, owned in
+            await self?.takeAlma(events, owned: owned, generation: generation)
+        }
+        feedTasks[.alma] = Task { [weak self] in
+            var refresh = self?.refreshEpoch
+            while !Task.isCancelled, let self {
+                let force = refresh != self.refreshEpoch
+                refresh = self.refreshEpoch
+                let link = await feed.tick(force: force)
+                guard !Task.isCancelled else { break }
+                self.info(.alma, link)
+                await Self.watch(1600)
+            }
+            await feed.stop()
+        }
+    }
+    func takeAlma(_ events: [Signal], owned: Set<Key>, generation: Int) {
+        guard enabled.contains(.alma), generation == almaGeneration else { return }
+        // A journal or an older installed relay can race the first pane snapshot.
+        // Retire its wait and cancel any queued CLI notification before publishing Alma.
+        let retire = owned.subtracting(almaOwned).compactMap { key -> Signal? in
+            guard ledger.row(key)?.phase.active == true || delayed[key] != nil else { return nil }
+            return Signal(key.source, key.session, .idle, baseline: true)
+        }
+        almaOwned = owned
+        accept(retire + events)
+    }
     private func startOrca() {
         let orca = OrcaFeed()
         orcaFeed = orca
@@ -887,7 +991,9 @@ extension PetModel {
                     {
                         self.ledger.remove(.orca)
                         self.running = self.ledger.active
-                        if self.balloon?.source == .orca { self.hideCurrent() }
+                        self.removeBalloons { $0.source == .orca }
+                        self.restoreWait()
+                        self.layout?()
                         await orca.reset()
                         guard !Task.isCancelled else { return }
                         busy = false
@@ -950,9 +1056,13 @@ extension PetModel {
                         }
                         continue
                     }
-                    guard let feed = self.journals[event.source], let signal = await feed.permission(event),
-                        self.journals[event.source] === feed, !Task.isCancelled
-                    else { continue }
+                    guard !self.almaOwned.contains(event.key), let feed = self.journals[event.source] else {
+                        continue
+                    }
+                    let (updates, signal) = await feed.preparePermission(event, hosts: self.enabled)
+                    guard self.journals[event.source] === feed, !Task.isCancelled else { continue }
+                    self.accept(updates)
+                    guard let signal, !self.almaOwned.contains(event.key) else { continue }
                     self.lastHook[event.source] = Date()
                     self.accept([signal])
                 }
@@ -1000,6 +1110,7 @@ extension PetModel {
                 .active,
                 [
                     .t3: "WebSocket · 实时监听", .openDesign: "本机设计任务 · 只读", .orca: "聊天与终端 · CLI 监听",
+                    .alma: "对话与 herdr · 本机实时监听",
                     .codex: "本机会话 · 增量监听", .claude: "本机会话与运行状态",
                 ][
                     src]!)

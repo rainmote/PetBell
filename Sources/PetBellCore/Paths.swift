@@ -24,6 +24,7 @@ public struct Home: Sendable {
         support = root.appendingPathComponent("Library/Application Support/PetBell")
     }
     public var inbox: URL { support.appendingPathComponent("Inbox") }
+    public var alma: URL { root.appendingPathComponent("Library/Application Support/alma") }
     public var t3DB: URL { t3.appendingPathComponent("userdata/statev2.sqlite") }
     public var runtime: URL { t3.appendingPathComponent("userdata/server-runtime.json") }
     public func cli(_ source: Source) -> URL? {

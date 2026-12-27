@@ -89,6 +89,8 @@ final class LiveTests: XCTestCase {
         let liveWait = await report.signals.last { $0.key.session == question && $0.phase == .waiting }
         XCTAssertEqual(liveWait?.conversation, "PetBell synthetic test")
         let dbWait = T3Database.read(h.t3DB, baseline: false)?.first { $0.key.session == question }
+        XCTAssertNotNil(dbWait?.requestID)
+        XCTAssertEqual(liveWait?.requestID, dbWait?.requestID)
         XCTAssertEqual(dbWait?.conversation, "PetBell synthetic test")
         XCTAssertEqual(dbWait?.label, "PetBell fixture")
         XCTAssertEqual(liveWait?.label, dbWait?.label)
@@ -113,6 +115,34 @@ final class LiveTests: XCTestCase {
         await live.stop()
     }
 
+    func testLocalAlmaReadOnly() async throws {
+        guard ProcessInfo.processInfo.environment["PETBELL_ALMA_READ"] == "1" else {
+            throw XCTSkip("optional native Alma desktop check")
+        }
+        let home = Home()
+        XCTAssertNotNil(AlmaHost.find(home))
+        if let rollout = ProcessInfo.processInfo.environment["PETBELL_ALMA_ROLLOUT"] {
+            let file = URL(fileURLWithPath: rollout)
+            XCTAssertTrue(AlmaHost.managesRollout(file))
+        }
+        for key in ["HC_TERMINAL_ID", "HERDR_PANE_ID"] {
+            let raw: Object = ["session_id": "s", "hook_event_name": "PermissionRequest"]
+            XCTAssertNil(BridgeEvent.permission(.codex, raw: raw, environment: [key: "p"]))
+        }
+        let feed = AlmaFeed(home) { events, owned in
+            print("Alma native events", events.count, "managed CLI sessions", owned.count)
+            XCTAssertTrue(events.allSatisfy { $0.source == .alma })
+        }
+        var link = await feed.tick()
+        for _ in 0..<35 {
+            if link.state == .active { break }
+            try await Task.sleep(for: .milliseconds(200))
+            link = await feed.tick()
+        }
+        await feed.stop()
+        XCTAssertEqual(link.state, .active)
+    }
+
     func testLocalReadOnly() async throws {
         guard ProcessInfo.processInfo.environment["PETBELL_LOCAL_READ"] == "1" else {
             throw XCTSkip("optional local read")
@@ -129,7 +159,7 @@ final class LiveTests: XCTestCase {
         }
         for s in [Source.codex, .claude] {
             let feed = JournalFeed(home, source: s)
-            let (signals, link) = await feed.tick()
+            let (signals, link) = await feed.tick(hosts: [.t3, .openDesign])
             print(s, "named", signals.filter { $0.conversation?.isEmpty == false }.count)
             print(s, link.state, "initial", signals.count, "active", signals.filter { $0.phase.active }.count)
             XCTAssertTrue(signals.allSatisfy { $0.baseline })

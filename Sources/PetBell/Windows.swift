@@ -246,7 +246,7 @@ extension NSRect {
         }
         if let b = model.balloon, (!model.quiet || b.demo), !model.drag, !paused {
             let region = screen.visibleFrame
-            let size = b.size
+            let size = BalloonView.size(for: model.balloons)
             let above = rect.maxY + size.height - 16 < region.maxY || rect.minY < region.minY + size.height - 16
             let y = above ? rect.maxY - 22 : rect.minY - size.height + 20
             let frame = NSRect(x: rect.midX - size.width / 2, y: y, width: size.width, height: size.height)

@@ -112,7 +112,7 @@ struct SetupView: View {
                                     get: { model.enabled.contains(source) },
                                     set: { model.toggle(source, $0) })
                             ).toggleStyle(PetSwitch(compact: true))
-                        }.frame(height: 41).padding(.horizontal, 12)
+                        }.frame(height: 35).padding(.horizontal, 12)
                         if source != .claude { Divider().padding(.leading, 50) }
                     }
                 }.modifier(Tile())

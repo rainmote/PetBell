@@ -11,6 +11,7 @@ public struct Transcript {
     private var generatedTitle: String?
     public var conversation: String? { customTitle ?? generatedTitle }
     public private(set) var ignored = false
+    fileprivate private(set) var mayBeHostedCLI = false
     public private(set) var current: Signal?
     private var run = ""
     private var questions = Set<String>()
@@ -23,7 +24,8 @@ public struct Transcript {
     }
     public static func managed(_ origin: String?) -> Bool {
         let tool = (origin ?? "").lowercased().filter { $0.isLetter || $0.isNumber }
-        return tool.contains("orca") || tool.hasPrefix("opendesign") || tool.hasPrefix("t3code") || tool == "t3"
+        return tool.hasPrefix("orca") || tool.hasPrefix("opendesign") || tool.hasPrefix("t3code") || tool == "t3"
+            || ["alma", "almadesktop", "almaserver", "almaacp", "herdr", "herdrcore"].contains(tool)
     }
     @discardableResult public mutating func parse(_ row: Object, now: Date = Date()) -> Signal? {
         guard !ignored, let kind = row["type"] as? String else { return nil }
@@ -33,6 +35,8 @@ public struct Transcript {
             switch kind {
             case "session_meta":
                 if let id = p["id"] as? String { key = id }
+                let origin = (p["originator"] as? String)?.lowercased() ?? ""
+                mayBeHostedCLI = origin.hasSuffix("codex-acp") || origin == "codex_cli_rs" || origin == "codex_tui"
                 if Self.managed(p["originator"] as? String) || (p["source"] as? Object)?["subagent"] != nil
                     || (p["source"] as? String) == "subagent"
                 {
@@ -171,7 +175,7 @@ public struct Transcript {
                 }
                 if !asks.isEmpty {
                     for item in asks { questions.insert(item["id"] as? String ?? "-") }
-                    return make(.waiting, row, now, detail: "等你回答")
+                    return make(.waiting, row, now, detail: "等你回答", requestID: asks.first?["id"] as? String)
                 }
                 switch m["stop_reason"] as? String {
                 case "end_turn", "stop_sequence": return make(.completed, row, now)
@@ -215,17 +219,23 @@ public struct Transcript {
             questions.remove(call)
         }
     }
-    private mutating func make(_ phase: Phase, _ row: Object, _ now: Date, detail: String = "") -> Signal {
+    private mutating func make(
+        _ phase: Phase, _ row: Object, _ now: Date, detail: String = "",
+        requestID: String? = nil
+    ) -> Signal {
         if phase.terminal {
             questions.removeAll()
             pendingItems.removeAll()
             asynchronous.removeAll()
         }
         let stamp = eventDate(row["timestamp"], fallback: now)
-        let s = Signal(
+        var s = Signal(
             source, key, phase, run: run, label: label, conversation: conversation,
             at: stamp.timeIntervalSince(now) > 30 ? now : stamp,
             detail: detail)
+        if phase == .waiting {
+            s.requestID = BridgeEvent.tag(requestID ?? (row["payload"] as? Object)?["call_id"] as? String)
+        }
         current = s
         return s
     }
@@ -256,6 +266,7 @@ private struct JournalStamp: Equatable {
 }
 
 final class Tail {
+    var checkedOwnerRun: String?
     private(set) var unreadable = false
     private var anchor = Data()
     fileprivate private(set) var stamp: JournalStamp?
@@ -299,6 +310,7 @@ final class Tail {
         }
         var removed = [Signal]()
         if reset {
+            checkedOwnerRun = nil
             if let current = parser.current, current.phase.active {
                 removed.append(Signal(parser.source, current.key.session, .idle, at: current.at, baseline: true))
             }
@@ -399,6 +411,8 @@ public actor JournalFeed {
     private var registry: [String: (status: String, time: Date)] = [:]
     private var codexNames = CodexNames()
     private var claudeNames = [String: String]()
+    private var hostedSessions = Set<String>()
+    private var pendingHooks = [String: Date]()
     private var reportedNames = [String: String]()
     private let fm = FileManager.default
     public init(_ home: Home, source: Source, notify: (@Sendable (JournalChanges.Kind) -> Void)? = nil) {
@@ -416,16 +430,27 @@ public actor JournalFeed {
         registry = [:]
         codexNames = CodexNames()
         claudeNames = [:]
+        hostedSessions = []
+        pendingHooks = [:]
         reportedNames = [:]
     }
     public func isManaged(_ id: String) -> Bool {
-        tails.values.contains { $0.parser.key == id && $0.parser.ignored }
+        hostedSessions.contains(id) || tails.values.contains { $0.parser.key == id && $0.parser.ignored }
+    }
+    /// Older relays may lack the host markers. Read new journals before accepting a
+    /// permission, returning any intervening lifecycle events to the normal consumer.
+    public func preparePermission(_ request: Signal, hosts: Set<Source>) -> ([Signal], Signal?) {
+        let unknown = !tails.values.contains { $0.parser.key == request.key.session }
+        let updates = tick(discoverNew: unknown, hosts: hosts).0
+        guard !HostedRun.matches(request, home: home, enabled: hosts) else { return (updates, nil) }
+        return (updates, permission(request))
     }
     /// The installed permission relay intentionally writes no conversation names.
     /// Join inside the app, even if the hook beats the first journal event.
     public func permission(_ request: Signal) -> Signal? {
         let id = request.key.session
         guard request.source == source, !isManaged(id) else { return nil }
+        pendingHooks[id] = request.at
         var event = request
         if source == .codex { codexNames.refreshIndex(home) }
         let parsed = tails.values.first { $0.parser.key == id }?.parser.conversation
@@ -544,7 +569,9 @@ public actor JournalFeed {
             watches[file] = JournalFileWatch(file, notify: notify)
         }
     }
-    public func tick(now: Date = Date(), discoverNew: Bool = false) -> ([Signal], FeedInfo) {
+    public func tick(now: Date = Date(), discoverNew: Bool = false, hosts: Set<Source> = []) -> (
+        [Signal], FeedInfo
+    ) {
         let folder = source == .codex ? home.codex : home.claude
         let names = source == .codex ? ["sessions"] : ["projects", "sessions"]
         var events = [Signal]()
@@ -560,6 +587,7 @@ public actor JournalFeed {
             watches.removeAll()
             paths.removeAll()
             registry.removeAll()
+            hostedSessions.removeAll()
             reportedNames.removeAll()
             codexNames = CodexNames()
             claudeNames.removeAll()
@@ -598,10 +626,22 @@ public actor JournalFeed {
             }
             maintainWatches()
         }
+        let previouslyHosted = hostedSessions
         for file in paths {
             let tail = tails[file] ?? Tail(source: source, file: file)
             tails[file] = tail
-            events += tail.read(file, start: start, now: now, baseline: initial)
+            let updates = tail.read(file, start: start, now: now, baseline: initial)
+            // A CLI can report before the first herdr snapshot. Check once per
+            // live turn, never once per token or for the cold history.
+            if tail.parser.mayBeHostedCLI, !hostedSessions.contains(tail.parser.key),
+                let last = updates.last, last.phase.active || !last.baseline, tail.checkedOwnerRun != last.run
+            {
+                tail.checkedOwnerRun = last.run
+                if AlmaHost.find(home) != nil, AlmaHost.managesRollout(file) {
+                    hostedSessions.insert(tail.parser.key)
+                }
+            }
+            events += updates
         }
         // FSEvents may report a rename as a removal and a fresh journal in one scan.
         // Retire the session only when no remaining reader reports it.
@@ -613,6 +653,35 @@ public actor JournalFeed {
         }
         if source == .claude { events += claudeStatus(now: now) }
         attachNames(to: &events, now: now)
+        if !hostedSessions.isEmpty {
+            events.removeAll { hostedSessions.contains($0.key.session) }
+            if !initial {
+                for id in hostedSessions.subtracting(previouslyHosted) {
+                    events.append(Signal(source, id, .idle, at: now, baseline: true))
+                }
+            }
+            hostedSessions.formIntersection(tails.values.map { $0.parser.key } + registry.keys)
+        }
+        // A hook can arrive before the writer has even created the journal.
+        // Retire that wait once the header identifies the parent application.
+        for (id, stamp) in pendingHooks {
+            if isManaged(id) {
+                if !events.contains(where: { $0.key.session == id && $0.phase == .idle && !$0.namesOnly }) {
+                    events.append(Signal(source, id, .idle, at: now, baseline: true))
+                }
+                pendingHooks.removeValue(forKey: id)
+            } else if now.timeIntervalSince(stamp) > 60 {
+                pendingHooks.removeValue(forKey: id)
+            }
+        }
+        // A later event may supply evidence unavailable at start. Clear the
+        // independent CLI row and any queued reminder for that turn.
+        if hosts.contains(.t3) || hosts.contains(.openDesign) {
+            for i in events.indices where HostedRun.matches(events[i], home: home, enabled: hosts) {
+                events[i].phase = .idle
+                events[i].baseline = true
+            }
+        }
         initial = false
         events.sort { $0.at < $1.at }
         if directoryIssue || tails.values.contains(where: { $0.unreadable }) {
@@ -651,12 +720,22 @@ public actor JournalFeed {
         claudeNames.removeAll(keepingCapacity: true)
         for f in children(home.claude.appendingPathComponent("sessions")) where f.pathExtension == "json" {
             guard let raw = LocalFile.read(f, max: 262144), let d = json(raw), let id = d["sessionId"] as? String,
-                let status = d["status"] as? String, !Transcript.managed(d["entrypoint"] as? String)
+                let status = d["status"] as? String
             else { continue }
             let stamp = eventDate(d["statusUpdatedAt"] ?? d["updatedAt"], fallback: now)
             guard now.timeIntervalSince(stamp) < 6 * 3600 else { continue }
-            if let pid = d["pid"] as? Int32, pid < 1 || kill(pid, 0) != 0 { continue }
+            let process = d["pid"] as? Int32
+            if let pid = process, pid < 1 || kill(pid, 0) != 0 { continue }
             present.insert(id)
+            var hosted = isManaged(id) || Transcript.managed(d["entrypoint"] as? String)
+            if !hosted, let process, registry[id] == nil, AlmaHost.find(home) != nil {
+                hosted = AlmaHost.manages(process, includeHerdr: true)
+            }
+            if hosted {
+                hostedSessions.insert(id)
+                registry[id] = (status, stamp)
+                continue
+            }
             if let name = d["name"] as? String, let origin = d["nameSource"] as? String,
                 ["custom", "user", "auto", "ai", "manual"].contains(origin)
             {
@@ -679,10 +758,13 @@ public actor JournalFeed {
                 phase = .ended
             default: continue
             }
-            result.append(
-                Signal(
-                    .claude, id, phase, label: basename(d["cwd"] as? String), at: stamp,
-                    baseline: initial || (previous == nil && stamp < start)))
+            var signal = Signal(
+                .claude, id, phase, label: basename(d["cwd"] as? String), at: stamp,
+                baseline: initial || (previous == nil && stamp < start))
+            if phase == .waiting, d["statusUpdatedAt"] != nil || d["updatedAt"] != nil {
+                signal.requestID = "registry/\(stamp.timeIntervalSince1970)"
+            }
+            result.append(signal)
         }
         for id in Array(registry.keys) where !present.contains(id) {
             let old = registry.removeValue(forKey: id)

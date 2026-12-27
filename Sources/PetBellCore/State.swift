@@ -1,12 +1,13 @@
 import Foundation
 
 public enum Source: String, CaseIterable, Codable, Sendable, Identifiable {
-    case t3, orca, openDesign, codex, claude
+    case t3, orca, alma, openDesign, codex, claude
     public var id: String { rawValue }
     public var name: String {
         switch self {
         case .t3: return "T3 Code"
         case .orca: return "Orca"
+        case .alma: return "Alma"
         case .openDesign: return "Open Design"
         case .codex: return "Codex"
         case .claude: return "Claude Code"
@@ -53,6 +54,9 @@ public struct Signal: Sendable {
     // A pane can be reused for an older Orca conversation. Its timestamps
     // and display names are independent of those from the previous session.
     var replacesSession = false
+    // A question can survive a transport switch. A design run can appear in several tables.
+    var requestID: String?
+    var designRunID: String?
     public var at: Date
     public var baseline: Bool
     public var detail: String
@@ -102,13 +106,15 @@ public struct Notice: Identifiable, Sendable {
 // All adapters converge here. Never retain a prompt, command line or assistant response.
 public struct Ledger {
     private var sessions: [Key: Row] = [:]
-    // Recent closed runs survive a transient disappearance from a transport. Keep the
+    // Closed runs and known requests survive a transient disappearance from a transport. Keep the
     // window small and expire it even if a pane was deleted before the next trim.
-    private struct Closure {
+    private struct Recent {
         var ids: [String]
         var at: Date
+        var run = ""
     }
-    private var closed: [Key: Closure] = [:]
+    private var closed: [Key: Recent] = [:]
+    private var asked: [Key: Recent] = [:]
     private var generation = 0
     public init() {}
     public var active: [Row] {
@@ -120,6 +126,7 @@ public struct Ledger {
     public mutating func remove(_ source: Source) {
         sessions = sessions.filter { $0.key.source != source }
         closed = closed.filter { $0.key.source != source }
+        asked = asked.filter { $0.key.source != source }
     }
 
     // Baselines are silent, including a cold start and the initial WebSocket snapshot.
@@ -158,6 +165,27 @@ public struct Ledger {
             // A generic "done" must never erase a specific failure or turn a cancellation into success.
             if old.phase == .cancelled || old.phase == .failed || s.phase == .ended { return nil }
         }
+        if s.phase == .waiting, let id = s.requestID, !id.isEmpty, id.utf8.count <= 1024 {
+            var requests = asked[s.key] ?? Recent(ids: [], at: now)
+            if s.replacesSession || (!s.run.isEmpty && !requests.run.isEmpty && s.run != requests.run) {
+                requests.ids = []
+            }
+            if requests.ids.contains(id) {
+                // An already answered CLI tool call cannot become pending again
+                // when its matching hook arrives late.
+                if let old, old.phase != .waiting, s.source == .codex || s.source == .claude { return nil }
+                s.baseline = true
+            } else {
+                requests.ids.append(id)
+                if requests.ids.count > 16 { requests.ids.removeFirst() }
+            }
+            if !s.run.isEmpty { requests.run = s.run }
+            requests.at = now
+            asked[s.key] = requests
+            if asked.count > 4096, let oldest = asked.min(by: { $0.value.at < $1.value.at })?.key {
+                asked.removeValue(forKey: oldest)
+            }
+        }
         if let old, old.phase == s.phase, !newRun {
             if s.detail.isEmpty && s.source != .t3 { s.detail = old.signal.detail }
             if s.at >= old.at { sessions[s.key] = Row(signal: s, serial: old.serial) }
@@ -169,7 +197,7 @@ public struct Ledger {
         if s.phase.terminal && !s.run.isEmpty && !closedRun {
             var previous = closed[s.key]?.ids ?? []
             previous.append(s.run)
-            closed[s.key] = Closure(ids: Array(previous.suffix(8)), at: now)
+            closed[s.key] = Recent(ids: Array(previous.suffix(8)), at: now)
             if closed.count > 4096, let oldest = closed.min(by: { $0.value.at < $1.value.at })?.key {
                 closed.removeValue(forKey: oldest)
             }
@@ -190,6 +218,7 @@ public struct Ledger {
             sessions.removeValue(forKey: key)
         }
         closed = closed.filter { now.timeIntervalSince($0.value.at) < 86400 }
+        asked = asked.filter { now.timeIntervalSince($0.value.at) < 86400 }
     }
 }
 

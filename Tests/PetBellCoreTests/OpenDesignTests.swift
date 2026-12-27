@@ -193,6 +193,36 @@ final class OpenDesignTests: XCTestCase {
         XCTAssertEqual(signals.filter { $0.phase == .failed }.count, 1)
         XCTAssertFalse(signals.contains { $0.phase == .completed })
     }
+    func testSharedRunWithLateChatRowOnlyClosesOnce() throws {
+        try sql(
+            """
+            DELETE FROM messages;
+            CREATE TABLE media_tasks(id,run_id,status,project_id,started_at,ended_at);
+            CREATE TABLE routine_runs(id,agent_run_id,status,project_id,started_at,completed_at);
+            INSERT INTO media_tasks VALUES ('m','\(run)','running','p',1800000000000,NULL);
+            INSERT INTO routine_runs VALUES ('r','\(run)','running','p',1800000000000,NULL);
+            """)
+        var tracker = OpenDesignTracker(), ledger = Ledger()
+        func check() throws -> [Notice] {
+            tracker.batch(try read(), now: now).compactMap { ledger.push($0, now: now) }
+        }
+        XCTAssertTrue(try check().isEmpty)
+        XCTAssertEqual(ledger.active.count, 1)
+        try sql(
+            """
+            UPDATE media_tasks SET status='succeeded',ended_at=1800000010000;
+            UPDATE routine_runs SET status='succeeded',completed_at=1800000010000;
+            """)
+        XCTAssertEqual(try check().count, 1)
+        try sql(
+            """
+            INSERT INTO messages VALUES ('chat','c','assistant','','\(run)','succeeded',2,1800000000000,1800000000000,1800000010000);
+            UPDATE strategy_task_runs SET settlement_reason='ended';
+            UPDATE strategy_task_executions SET outcome='completed';
+            """)
+        XCTAssertTrue(try check().isEmpty)
+    }
+
     func testCancellationErrorsStaleRowsAndInvalidSchema() async throws {
         for (state, phase) in [
             ("failed", Phase.failed), ("canceled", .cancelled), ("awaiting_approval", .waiting),

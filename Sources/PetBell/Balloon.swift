@@ -18,43 +18,62 @@ struct BalloonView: View {
     @ObservedObject var model: PetModel
     var pointer: CGFloat
     var above: Bool
+    private static let overlap: CGFloat = 16
+    static func size(for items: [Balloon]) -> NSSize {
+        let width = items.map { $0.size.width }.max() ?? 0
+        let height = items.reduce(CGFloat.zero) { $0 + $1.size.height }
+        return NSSize(width: width, height: height - CGFloat(max(0, items.count - 1)) * overlap)
+    }
     var body: some View {
-        if let b = model.balloon {
-            let tint: Color = b.phase == .idle ? .cornflower : b.phase.tint
-            ZStack(alignment: .topLeading) {
-                HStack(spacing: 4) {
-                    Button {
-                        if b.demo {
-                            model.hideCurrent(ack: true)
-                        } else if let app = b.source {
-                            model.returnTo(app, target: b.target, noticeID: b.noticeID)
-                        } else {
-                            model.hideCurrent()
-                            model.page = .activity
-                            model.openPanel?()
-                        }
-                    } label: {
-                        ReminderLabel(b: b)
-                    }.buttonStyle(.plain).help(b.demo ? "收起示例" : b.source == nil ? "查看动态" : b.spokenSummary)
-                        .accessibilityLabel(b.spokenSummary)
-                    ToolButton(icon: "xmark", hint: "收起提醒", side: 21) { model.hideCurrent(ack: true) }
-                }
-                .padding(.leading, 12).padding(.trailing, 8).frame(
-                    width: b.size.width - 24, height: b.size.height - 32
-                )
-                .background(Color.surface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(
-                        tint.opacity(0.17), lineWidth: 0.8)
-                )
-                .offset(y: above ? 0 : 8)
+        // The pending action stays closest to the pet, on either side of the display.
+        let items = model.balloons.sorted { a, b in
+            above ? (a.phase.terminal && b.phase == .waiting) : (a.phase == .waiting && b.phase.terminal)
+        }
+        let width = Self.size(for: items).width
+        VStack(spacing: -Self.overlap) {
+            ForEach(items) { b in
+                item(b, tip: items.count == 1 || b.phase == .waiting, width: width)
+            }
+        }
+    }
+    private func item(_ b: Balloon, tip: Bool, width: CGFloat) -> some View {
+        let position = min(b.size.width - 51, max(27, pointer - (width - b.size.width) / 2))
+        let tint: Color = b.phase == .idle ? .cornflower : b.phase.tint
+        return ZStack(alignment: .topLeading) {
+            HStack(spacing: 4) {
+                Button {
+                    if b.demo {
+                        model.hide(b, ack: true)
+                    } else if let app = b.source {
+                        model.returnTo(app, target: b.target, noticeID: b.noticeID)
+                    } else {
+                        model.hide(b)
+                        model.page = .activity
+                        model.openPanel?()
+                    }
+                } label: {
+                    ReminderLabel(b: b)
+                }.buttonStyle(.plain).help(b.demo ? "收起示例" : b.source == nil ? "查看动态" : b.spokenSummary)
+                    .accessibilityLabel(b.spokenSummary)
+                ToolButton(icon: "xmark", hint: "收起提醒", side: 21) { model.hide(b, ack: true) }
+            }
+            .padding(.leading, 12).padding(.trailing, 8).frame(
+                width: b.size.width - 24, height: b.size.height - 32
+            )
+            .background(Color.surface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(
+                    tint.opacity(0.17), lineWidth: 0.8)
+            )
+            .offset(y: above ? 0 : 8)
+            if tip {
                 Pointer().fill(Color.surface).frame(width: 22, height: 9)
                     .rotationEffect(.degrees(above ? 0 : 180)).offset(
-                        x: pointer - 11, y: above ? b.size.height - 33 : 0)
-            }.frame(width: b.size.width - 24, height: b.size.height - 24, alignment: .topLeading)
-                .shadow(color: Color.black.opacity(0.13), radius: 7, y: 3)
-                .frame(width: b.size.width, height: b.size.height)
-        }
+                        x: position - 11, y: above ? b.size.height - 33 : 0)
+            }
+        }.frame(width: b.size.width - 24, height: b.size.height - 24, alignment: .topLeading)
+            .shadow(color: Color.black.opacity(0.13), radius: 7, y: 3)
+            .frame(width: b.size.width, height: b.size.height)
     }
 }
 
