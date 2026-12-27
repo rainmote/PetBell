@@ -1,14 +1,52 @@
 伴铃 PetBell · macOS 本地任务提醒工具
 
-「橘子团」和「薄荷啾」由本项目的 Tools/DrawCompanions.swift 绘制。
+「橘子团」和「薄荷啾」由本项目的 Tools/DrawCompanions.swift 绘制。「斧头仔」由 Tools/Jelly.swift 原创绘制。「月铃喵」由 Tools/Luna.swift 原创绘制，造型和表情参考蓝色大肥鱼网站的猫耳角色设定与 agy-meme 专题，未使用站内图片或代码。
+https://xn--pssy23gqgbz2d718b.com/works/gemini202611130005.html
+https://xn--pssy23gqgbz2d718b.com/topics/agy-meme
+「小紫」由 Tools/Gemini.swift 使用 agy-meme 表情包的 16 张原图制作，含原图白色描边。
+专题署名为江南泉（jiangnanquan），形象设定致敬 ZipZipPipe。相关素材归原权利人所有。
+以上五套动画由 Tools/AnimateCompanions.swift 编排与编码。
 伴铃的图标由 Tools/Icon.swift 绘制。
 应用程序图标由 macOS 从用户已安装的程序读取，归各自权利人所有。
 
-外部视频目录兼容性参考
+「大肥鱼」内置视频来源
 PC2005-cloud / dsh-pet
 https://github.com/PC2005-cloud/dsh-pet
-历史版本支持的「大肥鱼」形象原型出自 @上善无形，相关设计出自 @ZipZipPipe。
-本项目不含该项目的视频、角色形象或程序代码。
+https://github.com/PC2005-cloud/dsh-pet/releases/tag/assets-mov
+参考版本 0.4.14（41adc398ee51c7cd966e01f8d97a906c7a363199）
+
+伴铃原样内置该项目发布的 15 个原始、未经改动的 MOV 片段。
+社区形象「大肥鱼」（鲸鱼娘）并非 DeepSeek 官方形象。
+原型「溟月」创作者 @上善无形  https://space.bilibili.com/4456176
+DeepSeek 版女仆鲸鱼娘设计 @ZipZipPipe  https://space.bilibili.com/4168597
+上游标注的形象许可为 CC BY-NC-SA 4.0（署名、非商业性使用、相同方式共享）。
+许可全文  https://creativecommons.org/licenses/by-nc-sa/4.0/deed.zh-hans
+作者声明  https://www.bilibili.com/opus/1247156596114456581
+请尊重上述署名与非商业使用要求。上游项目的 MIT 代码许可不替代形象授权。
+
 个人导入的素材保存在本机，使用前请确认相应权利。
 
 © 2026 伴铃 PetBell。保留所有权利。暂未授权第三方再分发本项目的代码、应用或原创角色。
+
+上游项目许可
+MIT License
+
+Copyright (c) 2026 PC2005-cloud
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

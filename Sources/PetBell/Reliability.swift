@@ -6,7 +6,7 @@ import UserNotifications
 
 extension PetModel {
     static var version: String {
-        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.3.3"
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.3.4"
     }
 
     func setPanelVisible(_ visible: Bool) {
@@ -217,6 +217,8 @@ extension PetModel {
                 try await reminder.deliver(ifCurrent: current) { request in
                     try await UNUserNotificationCenter.current().add(request)
                 }
+                // A correction can arrive while Notification Center is adding the old result.
+                if !current() { self?.retractNotification(id) }
             } catch {
                 guard current(), !Task.isCancelled else { return }
                 self?.notificationTargets.removeValue(forKey: id)
@@ -230,6 +232,9 @@ extension PetModel {
     }
     func removeWaitNotification(_ key: Key) {
         guard let id = notificationWaits.removeValue(forKey: key) else { return }
+        retractNotification(id)
+    }
+    func retractNotification(_ id: String) {
         notificationTargets.removeValue(forKey: id)
         if !preview && Bundle.main.bundleIdentifier != nil {
             let center = UNUserNotificationCenter.current()

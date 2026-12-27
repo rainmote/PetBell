@@ -190,14 +190,6 @@ extension NSRect {
             ) { [weak self] _ in
                 Task { @MainActor in self?.refresh() }
             })
-        // Ignore transparent margins even on top of another application's clickable controls.
-        let clock = Timer(timeInterval: 1.0 / 18, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.updateMouse() }
-        }
-        clock.tolerance = 0.015
-        RunLoop.main.add(clock, forMode: .common)
-        mouseTimer = clock
-        if !model.petVisible || paused { clock.fireDate = .distantFuture }
         if model.setupPending { show(atPet: true) } else { model.start() }
     }
     private func screen(for point: NSPoint) -> NSScreen? {
@@ -231,13 +223,15 @@ extension NSRect {
         refresh()
     }
     func refresh() {
-        guard let screen = screen(for: anchor) else { return }
+        guard let screen = screen(for: anchor) else {
+            stopMouseTracking()
+            return
+        }
         let size = model.size
         let r = NSRect(x: anchor.x - size / 2, y: anchor.y, width: size, height: size)
         let rect = model.drag ? r : r.contained(by: screen.visibleFrame, inset: 2)
         if !model.drag { anchor = NSPoint(x: rect.midX, y: rect.minY) }
         if model.petVisible && !paused {
-            if mouseTimer?.fireDate == .distantFuture { mouseTimer?.fireDate = Date() }
             if pet.frame != rect { pet.setFrame(rect, display: true) }
             surface.set(
                 model.pose, role: model.wardrobe.active,
@@ -245,7 +239,6 @@ extension NSRect {
             if !pet.isVisible { pet.orderFrontRegardless() }
         } else {
             closeGlance(lock: false)
-            mouseTimer?.fireDate = .distantFuture
             if pet.isVisible {
                 surface.suspend()
                 pet.orderOut(nil)
@@ -271,7 +264,7 @@ extension NSRect {
         } else if bubble.isVisible {
             bubble.orderOut(nil)
         }
-        if pet.isVisible { updateMouse(force: true) }
+        updateMouseTracking()
         let name =
             model.quiet
             ? "bell.slash.fill"
@@ -296,6 +289,30 @@ extension NSRect {
         if glance.isVisible { glance.orderOut(nil) }
         if glance.contentView != nil { glance.contentView = nil }
         nextMeasure = 0
+    }
+    private func stopMouseTracking() {
+        mouseTimer?.invalidate()
+        mouseTimer = nil
+    }
+    private func updateMouseTracking() {
+        guard model.petVisible, pet.isVisible, !paused, !passThrough else {
+            stopMouseTracking()
+            if passThrough {
+                pet.ignoresMouseEvents = true
+                closeGlance(lock: false)
+            }
+            return
+        }
+        // Hit-test transparent margins only while the pet can receive a click.
+        if mouseTimer == nil {
+            let clock = Timer(timeInterval: 1.0 / 18, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated { self?.updateMouse() }
+            }
+            clock.tolerance = 0.015
+            RunLoop.main.add(clock, forMode: .common)
+            mouseTimer = clock
+        }
+        updateMouse(force: true)
     }
     private func updateMouse(force: Bool = false) {
         trackGlance(point: NSEvent.mouseLocation, time: ProcessInfo.processInfo.systemUptime, force: force)
@@ -352,6 +369,8 @@ extension NSRect {
         }
     }
     #if DEBUG
+        var trackingMouse: Bool { mouseTimer?.isValid == true }
+        var ignoresClicks: Bool { pet.ignoresMouseEvents }
         var glanceState: (frame: NSRect, pet: NSRect, visible: Bool, key: Bool) {
             (glance.frame, pet.frame, glance.isVisible, glance.canBecomeKey)
         }
@@ -441,8 +460,10 @@ extension NSRect {
         let quick = NSMenuItem(title: "快速切换角色", action: nil, keyEquivalent: "")
         let sub = NSMenu(title: quick.title)
         sub.autoenablesItems = false
+        let byName = Dictionary(grouping: model.wardrobe.roles, by: \.name)
         for role in model.wardrobe.roles {
-            let choice = item(role.name, #selector(chooseRole(_:)))
+            let label = byName[role.name]?.count == 1 ? role.name : "\(role.name)（\(role.origin)）"
+            let choice = item(label, #selector(chooseRole(_:)))
             choice.representedObject = role.id
             choice.state = role.id == model.wardrobe.activeID ? .on : .off
             choice.isEnabled = !model.wardrobe.busy
@@ -495,9 +516,9 @@ extension NSRect {
     @objc private func testWait() { model.test(.waiting) }
     @objc private func toggleQuiet() { model.quiet.toggle() }
     @objc private func togglePet() { model.petVisible.toggle() }
-    @objc private func togglePassThrough() {
+    @objc func togglePassThrough() {
         passThrough.toggle()
-        updateMouse(force: true)
+        updateMouseTracking()
     }
     @objc private func homePet() { reset() }
     @objc private func finish() { NSApp.terminate(nil) }
@@ -551,12 +572,13 @@ extension NSRect {
         }
     #endif
     func shutdown() {
+        paused = true
+        stopMouseTracking()
         closeGlance()
         roleWindow?.close()
         dismiss()
         model.stop()
         surface.suspend()
-        mouseTimer?.invalidate()
         if let icon { NSStatusBar.system.removeStatusItem(icon) }
         for o in observers {
             NotificationCenter.default.removeObserver(o)

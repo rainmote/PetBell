@@ -7,6 +7,7 @@ import UniformTypeIdentifiers
 final class Wardrobe: ObservableObject {
     private let store: RoleStore
     private let defaults: UserDefaults?
+    let defaultRole: Companion
     @Published private(set) var roles: [Companion]
     @Published private(set) var activeID: String
     @Published private(set) var selectedID: String
@@ -18,7 +19,7 @@ final class Wardrobe: ObservableObject {
     var onChange: (() -> Void)?
     weak var window: NSWindow?
 
-    var active: Companion { roles.first { $0.id == activeID } ?? .fallback }
+    var active: Companion { roles.first { $0.id == activeID } ?? defaultRole }
     var selected: Companion { roles.first { $0.id == selectedID } ?? active }
     var busy: Bool { progress != nil }
     private var names: Set<String> { Set(roles.map(\.name)) }
@@ -27,25 +28,59 @@ final class Wardrobe: ObservableObject {
         store = RoleStore(home)
         defaults = p
         var list: [Companion] = []
-        if let media { list.append(.legacy(media)) }
+        let packs = Assets.resources.appendingPathComponent("精品角色", isDirectory: true)
+        let orange = Assets.resources.appendingPathComponent("Orange.png")
+        for entry in BundledRole.allCases {
+            if let character = Companion.premium(id: entry.rawValue, name: entry.name, in: packs) {
+                list.append(character)
+            } else if entry == .orange, FileManager.default.isReadableFile(atPath: orange.path) {
+                list.append(Companion(id: entry.rawValue, name: entry.name, source: .bundled(orange)))
+            }
+        }
+        // Unrendered development trees retain the orange sprite sheet.
+        let initial =
+            list.first { $0.id == BundledRole.initial.rawValue }
+            ?? list.first { $0.id == BundledRole.orange.rawValue } ?? .fallback
+        defaultRole = initial
+        let hasFish = list.contains { $0.id == BundledRole.fish.rawValue }
+        var migrated = Set<String>()
+        func addLibrary(_ url: URL, primary: Bool) {
+            let role = Companion.legacy(url, primary: primary)
+            if hasFish && Assets.matchesFish(url, in: packs) {
+                migrated.insert(role.id)
+            } else {
+                list.append(role)
+            }
+        }
+        if let media { addLibrary(media, primary: true) }
         let local = home.support.appendingPathComponent("Media")
         if readLibrary, let media, media.standardizedFileURL.path != local.standardizedFileURL.path,
             Assets.valid(local)
         {
-            list.append(.legacy(local, primary: false))
-        }
-        list.append(.fallback)
-        let orange = Assets.resources.appendingPathComponent("Orange.png")
-        if FileManager.default.isReadableFile(atPath: orange.path) {
-            list.append(Companion(id: "orange", name: "橘子团", source: .bundled(orange)))
+            addLibrary(local, primary: false)
         }
         if readLibrary { list.append(contentsOf: store.read()) }
         roles = list
-        // Keep existing choices. A clean installation starts with an animated character.
-        let initial = media == nil ? "orange" : "legacy"
-        let old = p?.bool(forKey: "fox") == true ? "fallback" : initial
-        let preferred = p?.string(forKey: "characterID") ?? old
-        let chosen = list.contains { $0.id == preferred } ? preferred : "fallback"
+        // Migrate saved selections without changing independent imports or customized media.
+        let saved = p?.string(forKey: "characterID")
+        let chosen: String
+        if let saved, list.contains(where: { $0.id == saved }) {
+            chosen = saved
+        } else if let saved, hasFish,
+            migrated.contains(saved) || (media == nil && saved == "legacy") || saved == "local-media"
+        {
+            chosen = BundledRole.fish.rawValue
+            p?.set(chosen, forKey: "characterID")
+        } else if saved == nil, p?.bool(forKey: "fox") != true,
+            list.contains(where: { $0.id == "legacy" })
+        {
+            chosen = "legacy"
+        } else {
+            chosen = initial.id
+            if saved == "fallback" || (saved == nil && p?.bool(forKey: "fox") == true) {
+                p?.set(chosen, forKey: "characterID")
+            }
+        }
         activeID = chosen
         selectedID = chosen
     }
@@ -62,7 +97,6 @@ final class Wardrobe: ObservableObject {
         guard !busy, roles.contains(where: { $0.id == id }) else { return }
         activeID = id
         defaults?.set(id, forKey: "characterID")
-        if id == "fallback" || id == "legacy" { defaults?.set(id == "fallback", forKey: "fox") }
         onChange?()
     }
 
@@ -156,7 +190,7 @@ final class Wardrobe: ObservableObject {
         do {
             try store.remove(role)
             roles.removeAll { $0.id == role.id }
-            if activeID == role.id { use("fallback") }
+            if activeID == role.id { use(defaultRole.id) }
             if selectedID == role.id { select(activeID) }
             onChange?()
         } catch { issue = error.localizedDescription }

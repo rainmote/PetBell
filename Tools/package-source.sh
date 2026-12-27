@@ -22,8 +22,8 @@ while IFS= read -r f || [[ -n "$f" ]]; do
     ""|/*|*..*|*/.*|*//*|*\\*) echo "Unsafe path in manifest: $f" >&2; exit 65;;
     .gitattributes|.gitignore|.swift-format|Package.swift|README.md|RIGHTS.md|build.sh) ;;
     Docs/*.png|Docs/*.md|Sources/*.swift|Sources/CSQLite/shim.h|Sources/CSQLite/module.modulemap|Tests/*.swift) ;;
-    Resources/Orange.png|Resources/Bell.png|Resources/薄荷啾/*.png|Resources/Info.plist|Resources/Credits.txt|Resources/PrivacyInfo.xcprivacy) ;;
-    Tools/*.swift|Tools/*.sh|Tools/check-source.py|Tools/reviewed-images.sha256|Tools/T3Fixture/provider.cjs|Tools/source-files.txt) ;;
+    Resources/Fish/*.mov|Resources/Orange.png|Resources/Bell.png|Resources/Gemini/[0-9].webp|Resources/Gemini/[0-9][0-9].webp|Resources/薄荷啾/*.png|Resources/Info.plist|Resources/Credits.txt|Resources/PrivacyInfo.xcprivacy) ;;
+    Tools/*.swift|Tools/*.sh|Tools/check-source.py|Tools/reviewed-fish.sha256|Tools/reviewed-images.sha256|Tools/T3Fixture/provider.cjs|Tools/source-files.txt) ;;
     Integrations/Orca/main.mjs|Integrations/Orca/main.test.ts|Integrations/Orca/orca-plugin.json) ;;
     *) echo "Not allowed in source bundle: $f" >&2; exit 65;;
   esac

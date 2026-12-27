@@ -50,6 +50,9 @@ public struct Signal: Sendable {
     /// know the name (e.g. a permission hook). An explicit empty string clears it.
     public var conversation: String?
     public internal(set) var namesOnly = false
+    // A pane can be reused for an older Orca conversation. Its timestamps
+    // and display names are independent of those from the previous session.
+    var replacesSession = false
     public var at: Date
     public var baseline: Bool
     public var detail: String
@@ -128,7 +131,7 @@ public struct Ledger {
             s.at.timeIntervalSince1970.isFinite
         else { return nil }
         if s.at.timeIntervalSince(now) > 30 { s.at = now }
-        let old = sessions[s.key]
+        let old = s.replacesSession ? nil : sessions[s.key]
         if s.namesOnly {
             // A late title can arrive while a newer hook is waiting, or after a
             // completion. It must never change status, timestamps or deduplication.
@@ -156,7 +159,7 @@ public struct Ledger {
             if old.phase == .cancelled || old.phase == .failed || s.phase == .ended { return nil }
         }
         if let old, old.phase == s.phase, !newRun {
-            if s.detail.isEmpty { s.detail = old.signal.detail }
+            if s.detail.isEmpty && s.source != .t3 { s.detail = old.signal.detail }
             if s.at >= old.at { sessions[s.key] = Row(signal: s, serial: old.serial) }
             return nil
         }
@@ -229,9 +232,40 @@ public func eventDate(_ value: Any?, fallback: Date = Date()) -> Date {
         return Date(timeIntervalSince1970: seconds)
     }
     guard let value = value as? String, value.utf8.count < 128 else { return fallback }
-    let iso = ISO8601DateFormatter()
-    iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-    if let date = iso.date(from: value) { return date }
-    iso.formatOptions = [.withInternetDateTime]
-    return iso.date(from: value) ?? fallback
+    return EventDateParser.current.parse(value) ?? fallback
+}
+
+// The regex and fallback formatters are not Sendable. Reuse them within one
+// synchronous parse on the current thread, never across an actor suspension.
+private final class EventDateParser {
+    static var current: EventDateParser {
+        let cache = Thread.current.threadDictionary
+        let key = "io.petbell.eventDateParser"
+        if let existing = cache[key] as? EventDateParser { return existing }
+        let parser = EventDateParser()
+        cache[key] = parser
+        return parser
+    }
+    private let utc =
+        #/[0-9]{4}-[0-9]{2}-[0-9]{2}T(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](?:\.[0-9]{3})?Z/#
+    private lazy var fractional = formatter(true)
+    private lazy var seconds = formatter(false)
+    private func formatter(_ fractional: Bool) -> ISO8601DateFormatter {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions =
+            fractional ? [.withInternetDateTime, .withFractionalSeconds] : [.withInternetDateTime]
+        return formatter
+    }
+    func parse(_ value: String) -> Date? {
+        // FormatStyle rolls invalid clock fields into the next minute or day.
+        // Only use its fast path for the exact UTC shapes written by the journals.
+        if value.hasSuffix("Z"), value.wholeMatch(of: utc) != nil,
+            let stamp = try? Date.ISO8601FormatStyle(includingFractionalSeconds: value.utf8.count == 24).parse(
+                value)
+        {
+            // Match the original formatter's millisecond precision for duplicate comparisons.
+            return Date(timeIntervalSince1970: (stamp.timeIntervalSince1970 * 1000).rounded() / 1000)
+        }
+        return fractional.date(from: value) ?? seconds.date(from: value)
+    }
 }

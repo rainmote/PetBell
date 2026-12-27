@@ -52,9 +52,42 @@ __pycache__/
 /Resources/pet.json
 /Resources/spritesheet.*
 *.mov
+# Only the 15 pinned animation clips for the bundled fish.
+!/Resources/Fish/东张西望.mov
+!/Resources/Fish/写代码.mov
+!/Resources/Fish/工作状态-原地踱步张望.mov
+!/Resources/Fish/工作状态-垂头叹气冒汗.mov
+!/Resources/Fish/工作状态-忙碌点按.mov
+!/Resources/Fish/工作状态-思考冒泡.mov
+!/Resources/Fish/工作状态-清点归档.mov
+!/Resources/Fish/工作状态-雀跃庆祝.mov
+!/Resources/Fish/待机呼吸休闲.mov
+!/Resources/Fish/点击回应-元气挥手.mov
+!/Resources/Fish/点击回应-开心跃动.mov
+!/Resources/Fish/睡觉-循环.mov
+!/Resources/Fish/被鼠标拖拽悬空反馈.mov
+!/Resources/Fish/超大伸懒腰.mov
+!/Resources/Fish/轻快记录.mov
 *.mp4
 *.m4v
 *.webp
+# Only the 16 reviewed Gemini originals are part of the build.
+!/Resources/Gemini/0.webp
+!/Resources/Gemini/1.webp
+!/Resources/Gemini/15.webp
+!/Resources/Gemini/21.webp
+!/Resources/Gemini/25.webp
+!/Resources/Gemini/29.webp
+!/Resources/Gemini/32.webp
+!/Resources/Gemini/33.webp
+!/Resources/Gemini/34.webp
+!/Resources/Gemini/39.webp
+!/Resources/Gemini/43.webp
+!/Resources/Gemini/44.webp
+!/Resources/Gemini/47.webp
+!/Resources/Gemini/5.webp
+!/Resources/Gemini/6.webp
+!/Resources/Gemini/8.webp
 *.gif
 
 # Local configuration, credentials and Apple signing material

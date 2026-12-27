@@ -39,6 +39,7 @@ public actor T3Live {
         config.timeoutIntervalForRequest = 7
         urlSession = URLSession(configuration: config, delegate: LocalSession(), delegateQueue: nil)
     }
+    deinit { urlSession.invalidateAndCancel() }
     public static func loopback(_ runtime: Object) -> URL? {
         guard let spec = runtime["origin"] as? String, let url = URL(string: spec),
             ["127.0.0.1", "localhost", "[::1]", "::1"].contains(url.host),

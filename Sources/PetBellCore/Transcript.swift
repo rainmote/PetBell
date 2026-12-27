@@ -1,4 +1,5 @@
 import CSQLite
+import Darwin
 import Foundation
 
 /// Only lifecycle fields and explicit display names leave the reader.
@@ -72,6 +73,8 @@ public struct Transcript {
                     return make(item == "turn_failed" || status == "failed" ? .failed : .completed, row, now)
                 case "exec_approval_request", "apply_patch_approval_request", "request_permissions",
                     "request_user_input", "elicitation_request":
+                    // Results from another parallel tool must not resolve this request.
+                    if let call = p["call_id"] as? String, !call.isEmpty { questions.insert(call) }
                     return make(.waiting, row, now)
                 case "token_count", "agent_message", "user_message":
                     if current == nil { return make(.working, row, now) }
@@ -228,13 +231,36 @@ public struct Transcript {
     }
 }
 
+// A path can change while a writer still has the same journal open. Use
+// identity for moves and the exact modification time for in-place rewrites.
+private struct JournalStamp: Equatable {
+    struct ID: Hashable {
+        let device: dev_t
+        let inode: ino_t
+    }
+    let id: ID
+    let bytes: UInt64
+    let seconds: Int
+    let nanoseconds: Int
+    init(_ info: stat) {
+        id = ID(device: info.st_dev, inode: info.st_ino)
+        bytes = UInt64(info.st_size)
+        seconds = info.st_mtimespec.tv_sec
+        nanoseconds = info.st_mtimespec.tv_nsec
+    }
+    init?(at url: URL) {
+        var info = stat()
+        guard lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_size >= 0 else { return nil }
+        self.init(info)
+    }
+}
+
 final class Tail {
     private(set) var unreadable = false
     private var anchor = Data()
-    private var modified: Date?
+    fileprivate private(set) var stamp: JournalStamp?
     var parser: Transcript
     private var offset: UInt64 = 0
-    private var inode: UInt64 = 0
     private var fragment = Data()
     private var discarding = false
     private var invalidHeader = false
@@ -242,19 +268,14 @@ final class Tail {
         parser = Transcript(source, fileID: file.deletingPathExtension().lastPathComponent)
     }
     func read(_ file: URL, start: Date, now: Date, baseline: Bool) -> [Signal] {
-        guard let attrs = try? FileManager.default.attributesOfItem(atPath: file.path),
-            attrs[.type] as? FileAttributeType == .typeRegular,
-            let mtime = attrs[.modificationDate] as? Date,
-            let bytes = (attrs[.size] as? NSNumber)?.uint64Value,
-            let number = (attrs[.systemFileNumber] as? NSNumber)?.uint64Value
-        else {
+        guard let observed = JournalStamp(at: file) else {
             unreadable = true
             return []
         }
-        if bytes == offset && number == inode && mtime == modified && (!unreadable || invalidHeader) { return [] }
-        if (invalidHeader || parser.ignored) && number == inode && bytes > offset {
-            offset = bytes
-            modified = mtime
+        if observed.bytes == offset && observed == stamp && (!unreadable || invalidHeader) { return [] }
+        if (invalidHeader || parser.ignored) && observed.id == stamp?.id && observed.bytes > offset {
+            offset = observed.bytes
+            stamp = observed
             return []
         }
         guard let (reader, info) = LocalFile.regular(file) else {
@@ -262,10 +283,11 @@ final class Tail {
             return []
         }
         defer { try? reader.close() }
-        let size = UInt64(info.st_size), identity = UInt64(info.st_ino)
+        // Recheck the actual descriptor in case the path was replaced after lstat.
+        let opened = JournalStamp(info), size = opened.bytes
         var reset =
-            inode != 0
-            && (identity != inode || offset > size || (invalidHeader && offset == size && mtime != modified))
+            stamp != nil
+            && (opened.id != stamp?.id || offset > size || (invalidHeader && offset == size && opened != stamp))
         if !reset && offset >= UInt64(anchor.count) && !anchor.isEmpty {
             do {
                 try reader.seek(toOffset: offset - UInt64(anchor.count))
@@ -287,12 +309,12 @@ final class Tail {
             invalidHeader = false
             parser = Transcript(parser.source, fileID: file.deletingPathExtension().lastPathComponent)
         }
-        inode = identity
-        modified = mtime
+        stamp = opened
         unreadable = false
         if parser.ignored || size <= offset { return removed }
         let fresh = offset == 0
         var events = [Signal]()
+        var lastInSnapshot: Signal?
         do {
             // Recover the source metadata and a bounded window on startup even with multi-GB logs.
             if fresh && size > 1_572_864 {
@@ -333,7 +355,14 @@ final class Tail {
                         if !discarding && !fragment.isEmpty, let object = json(fragment),
                             let event = parser.parse(object, now: now)
                         {
-                            events.append(event)
+                            if fresh {
+                                // A cold snapshot only exposes its final state. Keep live
+                                // transitions for files created after monitoring began.
+                                lastInSnapshot = event
+                                if !baseline && event.at >= start { events.append(event) }
+                            } else {
+                                events.append(event)
+                            }
                         }
                         fragment = Data()
                         discarding = false
@@ -347,11 +376,8 @@ final class Tail {
             return removed + events
         }
         if fresh {
-            guard var last = events.last, now.timeIntervalSince(last.at) < 6 * 3600 else { return removed }
-            if !baseline {
-                let live = events.filter { $0.at >= start }
-                if !live.isEmpty { return removed + live }
-            }
+            guard var last = lastInSnapshot, now.timeIntervalSince(last.at) < 6 * 3600 else { return removed }
+            if !events.isEmpty { return removed + events }
             last.baseline = true
             return removed + [last]
         }
@@ -406,19 +432,33 @@ public actor JournalFeed {
         event.conversation = source == .codex ? codexNames[id] ?? parsed : parsed ?? claudeNames[id]
         return event
     }
-    private func children(_ dir: URL) -> [URL] {
+    private func children(_ dir: URL, keys: [URLResourceKey] = [.contentModificationDateKey]) -> [URL] {
         do {
             return try fm.contentsOfDirectory(
                 at: dir,
-                includingPropertiesForKeys: [.contentModificationDateKey], options: .skipsHiddenFiles)
+                includingPropertiesForKeys: keys, options: .skipsHiddenFiles)
         } catch {
             if fm.fileExists(atPath: dir.path) { directoryIssue = true }
             return []
         }
     }
     private func discover(now: Date) -> [URL] {
-        var candidates = Set<URL>()
+        let cutoff = now.addingTimeInterval(-36 * 3600)
+        let flags: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey]
+        let keys = flags.union([.contentModificationDateKey])
+        func recentJournal(_ url: URL) -> (URL, Date)? {
+            guard
+                let stamp = try? url.resourceValues(forKeys: [.contentModificationDateKey])
+                    .contentModificationDate,
+                stamp > cutoff, url.pathExtension == "jsonl",
+                let attributes = try? url.resourceValues(forKeys: flags),
+                attributes.isRegularFile == true, attributes.isSymbolicLink == false
+            else { return nil }
+            return (url, stamp)
+        }
+        var recent = [(URL, Date)]()
         if source == .codex {
+            var candidates = Set<URL>()
             let dir = home.codex.appendingPathComponent("sessions")
             let fmt = DateFormatter()
             fmt.calendar = Calendar(identifier: .gregorian)
@@ -474,28 +514,25 @@ public actor JournalFeed {
                     }
                 }
             }
+            // SQLite and the filesystem may name the same file via /private/var and /var.
+            recent = Set(candidates.map { $0.standardizedFileURL.path }).compactMap {
+                recentJournal(URL(fileURLWithPath: $0, isDirectory: false))
+            }
         } else {
-            for folder in children(home.claude.appendingPathComponent("projects"))
+            // Claude files have one directory source. Use the metadata returned by
+            // enumeration directly, without normalizing and re-reading every path.
+            let projects = home.claude.appendingPathComponent("projects")
+            let prefetch = Array(keys)
+            for folder in children(projects, keys: [.isDirectoryKey, .isSymbolicLinkKey])
             where folder.hasDirectoryPath
                 && (try? folder.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == false
             {
-                for u in children(folder) where u.pathExtension == "jsonl" { candidates.insert(u) }
+                for file in children(folder, keys: prefetch) {
+                    if let journal = recentJournal(file) { recent.append(journal) }
+                }
             }
         }
-        // The same journal may be listed under /private/var and /var by the
-        // filesystem and SQLite. Normalize before reserving watcher slots.
-        return Set(candidates.map { $0.standardizedFileURL.path }).compactMap { path -> (URL, Date)? in
-            let u = URL(fileURLWithPath: path, isDirectory: false)
-            guard
-                let attributes = try? u.resourceValues(forKeys: [
-                    .contentModificationDateKey, .isRegularFileKey, .isSymbolicLinkKey,
-                ]),
-                attributes.isRegularFile == true, attributes.isSymbolicLink != true,
-                let stamp = attributes.contentModificationDate,
-                now.timeIntervalSince(stamp) < 36 * 3600
-            else { return nil }
-            return (u, stamp)
-        }.sorted(by: { $0.1 > $1.1 }).prefix(96).map(\.0)
+        return recent.sorted { $0.1 > $1.1 }.prefix(96).map(\.0)
     }
 
     private func maintainWatches() {
@@ -539,22 +576,40 @@ public actor JournalFeed {
         }) {
             return ([], FeedInfo(.warning, "无法读取会话目录"))
         }
+        var removed = Set<String>()
         if discoverNew || now.timeIntervalSince(lastScan) > 2.4 {
             directoryIssue = false
             let previous = paths
             paths = discover(now: now)
-            maintainWatches()
             lastScan = now
-            for url in previous where !paths.contains(url) {
-                if let last = tails.removeValue(forKey: url)?.parser.current, last.phase.active {
-                    events.append(Signal(source, last.key.session, .idle, at: now, baseline: true))
+            let retained = Set(paths)
+            var detached = [JournalStamp.ID: Tail]()
+            for url in previous where !retained.contains(url) {
+                guard let tail = tails.removeValue(forKey: url) else { continue }
+                if let id = tail.stamp?.id { detached[id] = tail }
+                if let last = tail.parser.current, last.phase.active { removed.insert(last.key.session) }
+            }
+            // Preserve offsets, partial lines and pending calls across a move. Replaying
+            // the start and approval of a live run would produce a second alert.
+            for url in paths where !detached.isEmpty && tails[url] == nil {
+                if let id = JournalStamp(at: url)?.id, let moved = detached.removeValue(forKey: id) {
+                    tails[url] = moved
                 }
             }
+            maintainWatches()
         }
         for file in paths {
             let tail = tails[file] ?? Tail(source: source, file: file)
             tails[file] = tail
             events += tail.read(file, start: start, now: now, baseline: initial)
+        }
+        // FSEvents may report a rename as a removal and a fresh journal in one scan.
+        // Retire the session only when no remaining reader reports it.
+        if !removed.isEmpty {
+            for tail in tails.values where !tail.parser.ignored {
+                if let current = tail.parser.current { removed.remove(current.key.session) }
+            }
+            for id in removed { events.append(Signal(source, id, .idle, at: now, baseline: true)) }
         }
         if source == .claude { events += claudeStatus(now: now) }
         attachNames(to: &events, now: now)

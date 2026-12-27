@@ -339,7 +339,7 @@ struct ControlPanel: View {
             if model.media != nil {
                 Text("大肥鱼 · @上善无形、@ZipZipPipe · CC BY-NC-SA 4.0").font(.system(size: 11))
             } else {
-                Text("内置角色「橘子团」 · 可在角色库导入自己的形象").font(.system(size: 11))
+                Text("可在角色库切换内置角色或导入自己的形象").font(.system(size: 11))
             }
         }.font(.system(size: 11.5)).foregroundStyle(Color.mutedInk).padding(.horizontal, 3).fixedSize(
             horizontal: false, vertical: true)

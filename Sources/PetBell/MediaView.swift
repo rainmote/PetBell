@@ -260,9 +260,14 @@ private final class PlaybackResources {
             RunLoop.main.add(clock, forMode: .common)
             resources.timer = clock
         }
+        // Built-in clips ease in from a common neutral pose. Pick a readable action for a static preview.
+        var posterTime = CMTime.zero
+        if case .premium = newRole.source, reduced || snapshot {
+            posterTime = CMTime(value: newPose == .wave ? 10 : 22, timescale: 24)
+        }
         let token = epoch
         loadJob = Task { [weak self] in
-            let frame = try? await CharacterImages.poster(first)
+            let frame = try? await CharacterImages.poster(first, at: posterTime)
             guard let self, token == self.epoch, self.drawn == 0, !self.playlist.isEmpty else { return }
             if let image = frame {
                 self.present(image)
@@ -375,7 +380,7 @@ private final class PlaybackResources {
         itemIDs.removeAll()
         player.removeAllItems()
         needsLayout = true
-        present(Assets.bell)
+        present(Assets.fallbackImage)
     }
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
         guard onImport != nil,

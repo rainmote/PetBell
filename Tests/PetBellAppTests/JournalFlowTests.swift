@@ -46,6 +46,8 @@
                 model.links[.codex] != nil && model.links[.claude] != nil
                     && fm.fileExists(atPath: home.inbox.appendingPathComponent(".listening").path)
             }
+            XCTAssertEqual(model.activeFeedSources, [.codex, .claude])
+            XCTAssertTrue(model.checkingInbox)
             let file = codex.appendingPathComponent("rollout-test.jsonl")
             let names = home.codex.appendingPathComponent("session_index.jsonl")
             try Data("{\"id\":\"direct\",\"thread_name\":\"Check output\"}\n".utf8).write(to: names)
@@ -100,16 +102,91 @@
             }
             XCTAssertEqual(model.recent.count, 3)
             model.toggle(.claude, false)
+            XCTAssertTrue(model.checkingInbox)
             model.toggle(.codex, false)
             XCTAssertTrue(model.running.isEmpty)
+            XCTAssertTrue(model.activeFeedSources.isEmpty)
+            XCTAssertFalse(model.checkingInbox)
+            XCTAssertFalse(fm.fileExists(atPath: home.inbox.appendingPathComponent(".listening").path))
             try out.write(contentsOf: line("event_msg", ["type": "task_started", "turn_id": "2"]))
             try await Task.sleep(nanoseconds: 350_000_000)
             XCTAssertFalse(model.running.contains(where: { $0.source == .codex }))
             model.toggle(.codex, true)
-            try await wait("cold-reconnect") { model.workingCount == 1 }
+            try await wait("cold-reconnect") {
+                model.workingCount == 1
+                    && fm.fileExists(atPath: home.inbox.appendingPathComponent(".listening").path)
+            }
+            XCTAssertEqual(model.activeFeedSources, [.codex])
+            XCTAssertTrue(model.checkingInbox)
             XCTAssertEqual(model.recent.count, 3)
             model.stop()
+            XCTAssertTrue(model.activeFeedSources.isEmpty)
+            XCTAssertFalse(model.checkingInbox)
             XCTAssertFalse(fm.fileExists(atPath: home.inbox.appendingPathComponent(".listening").path))
+        }
+
+        @MainActor func testSharedInboxDoesNotReplayHooksFromDisabledInterval() async throws {
+            let fm = FileManager.default
+            let root = fm.temporaryDirectory.appendingPathComponent("petbell-flow-\(UUID())")
+            let home = Home(root: root, env: [:])
+            let model = PetModel(home: home, preview: true)
+            defer {
+                model.stop()
+                try? fm.removeItem(at: root)
+            }
+            model.startTestJournals()
+            let marker = home.inbox.appendingPathComponent(".listening")
+            let end = Date().addingTimeInterval(5)
+            while !fm.fileExists(atPath: marker.path) && Date() < end {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            XCTAssertTrue(fm.fileExists(atPath: marker.path))
+            model.toggle(.codex, false)
+            try BridgeEvent(.codex, key: "disabled", state: "waiting").enqueue(home: home)
+            model.toggle(.codex, true)
+            try BridgeEvent(.codex, key: "active", state: "waiting").enqueue(home: home)
+            while !model.waiting.contains(where: { $0.id.session == "active" }) && Date() < end {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            XCTAssertEqual(model.waiting.map(\.id.session), ["active"])
+        }
+
+        @MainActor func testRapidlyTogglingSourcesRetiresOldReaders() async throws {
+            let fm = FileManager.default
+            let root = fm.temporaryDirectory.appendingPathComponent("petbell-flow-\(UUID())")
+            let home = Home(root: root, env: [:])
+            let marker = home.inbox.appendingPathComponent(".listening")
+            let model = PetModel(home: home, preview: true)
+            defer {
+                model.stop()
+                try? fm.removeItem(at: root)
+            }
+            model.startTestJournals()
+            model.toggle(.codex, false)
+            model.toggle(.claude, false)
+            for _ in 0..<5 {
+                // No actor suspension until Orca is off, so this cannot run a real CLI.
+                for source in Source.allCases { model.toggle(source, true) }
+                XCTAssertEqual(model.activeFeedSources, Set(Source.allCases))
+                XCTAssertTrue(model.checkingInbox)
+                model.toggle(.orca, false)
+                model.toggle(.claude, false)
+                model.toggle(.codex, false)
+                XCTAssertEqual(model.activeFeedSources, [.openDesign, .t3])
+                XCTAssertFalse(model.checkingInbox)
+                await Task.yield()
+                model.toggle(.t3, false)
+                model.toggle(.openDesign, false)
+                XCTAssertTrue(model.activeFeedSources.isEmpty)
+                XCTAssertNil(model.t3Feed)
+            }
+            model.snooze(minutes: 1, now: Date().addingTimeInterval(-59.95))
+            let end = Date().addingTimeInterval(3)
+            while model.quiet && Date() < end { try await Task.sleep(for: .milliseconds(20)) }
+            XCTAssertFalse(model.quiet)
+            XCTAssertTrue(model.links.values.allSatisfy { $0.state == .disabled })
+            XCTAssertTrue(model.lastCheck.isEmpty)
+            XCTAssertFalse(fm.fileExists(atPath: marker.path))
         }
     }
 #endif

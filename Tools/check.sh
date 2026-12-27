@@ -8,6 +8,15 @@ mode="${1:---offline}"
 [[ "$mode" == --offline || "$mode" == --integrations ]] || { echo 'Usage: Tools/check.sh [--offline | --integrations]' >&2; exit 64; }
 for file in build.sh Tools/*.sh Tools/T3Fixture/*.sh; do bash -n "$file"; done
 plutil -lint Resources/Info.plist Resources/PrivacyInfo.xcprivacy
+./Tools/check-role.sh --self-test
+(cd Resources/Fish && shasum -a 256 -c ../../Tools/reviewed-fish.sha256 >/dev/null)
+if [[ -d Resources/精品角色 ]]; then
+  for role in 小紫 橘子团 薄荷啾 斧头仔 月铃喵 大肥鱼; do
+    ./Tools/check-role.sh --mode full --min-quality premium "Resources/精品角色/$role"
+  done
+else
+  ./Tools/check-role.sh --mode full --min-quality premium Resources/Fish
+fi
 swift build --scratch-path "$PETBELL_BUILD" -Xswiftc -strict-concurrency=complete -Xswiftc -warnings-as-errors
 swift test --scratch-path "$PETBELL_BUILD" --skip LiveTests
 if [[ "$mode" == --integrations ]]; then

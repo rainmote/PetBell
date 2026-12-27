@@ -180,17 +180,134 @@ final class CharacterTests: XCTestCase {
         let media = Assets.locate(nil, home: home)
         XCTAssertNil(media)
         let box = Wardrobe(home, media: media, defaults: prefs)
-        XCTAssertEqual(box.activeID, "orange")
-        XCTAssertEqual(box.active.name, "橘子团")
+        let packs = Assets.resources.appendingPathComponent("精品角色")
+        let rendered = RoleStore.directory(packs)
+        XCTAssertEqual(box.activeID, rendered ? "gemini" : "orange")
+        XCTAssertEqual(box.selectedID, box.activeID)
+        XCTAssertEqual(box.active.name, rendered ? "小紫" : "橘子团")
         XCTAssertEqual(box.active.count, PetPose.allCases.count)
         XCTAssertNil(prefs.object(forKey: "characterID"))
-        for pose in PetPose.allCases {
-            guard case let .sheet(url) = box.active.material(for: pose) else { return XCTFail() }
-            let seq = try await CharacterFrames.shared.sequence(url, sprite: true, pose: pose, cat: true)
-            XCTAssertGreaterThan(seq.frames.count, 1)
+        if rendered {
+            XCTAssertEqual(BundledRole.allCases.map(\.name), ["小紫", "橘子团", "薄荷啾", "斧头仔", "月铃喵", "大肥鱼"])
+            for (id, name) in [
+                ("gemini", "小紫"), ("orange", "橘子团"), ("mint", "薄荷啾"), ("jelly", "斧头仔"), ("luna", "月铃喵"),
+                ("fish", "大肥鱼"),
+            ] {
+                let role = try XCTUnwrap(box.roles.first { $0.id == id })
+                XCTAssertEqual(role.name, name)
+                XCTAssertEqual(role.origin, "内置 · 精品级")
+                XCTAssertFalse(role.owned)
+                XCTAssertFalse(role.canEdit)
+                let image = await CharacterFrames.shared.thumbnail(role)
+                XCTAssertNotNil(image)
+                for pose in PetPose.allCases {
+                    guard case let .movies(urls, wide) = role.material(for: pose) else { return XCTFail() }
+                    XCTAssertTrue(wide)
+                    XCTAssertFalse(role.usesDefault(pose))
+                    let first = try XCTUnwrap(urls.first)
+                    _ = try await CharacterImages.poster(first)
+                }
+            }
+            box.select("mint")
+            XCTAssertEqual(box.activeID, "gemini")
+            box.use("mint")
+            XCTAssertEqual(Wardrobe(home, media: nil, defaults: prefs).activeID, "mint")
+            box.select("jelly")
+            XCTAssertEqual(box.activeID, "mint")
+            box.use("jelly")
+            XCTAssertEqual(Wardrobe(home, media: nil, defaults: prefs).active.name, "斧头仔")
+            box.select("luna")
+            XCTAssertEqual(box.activeID, "jelly")
+            box.use("luna")
+            XCTAssertEqual(Wardrobe(home, media: nil, defaults: prefs).active.name, "月铃喵")
+            box.use("fish")
+            XCTAssertEqual(Wardrobe(home, media: nil, defaults: prefs).active.name, "大肥鱼")
+            box.use("orange")
+            XCTAssertEqual(Wardrobe(home, media: nil, defaults: prefs).activeID, "orange")
+            box.use("gemini")
+            XCTAssertEqual(Wardrobe(home, media: temp, defaults: prefs).activeID, "gemini")
+        } else {
+            for pose in PetPose.allCases {
+                guard case let .sheet(url) = box.active.material(for: pose) else { return XCTFail() }
+                let seq = try await CharacterFrames.shared.sequence(url, sprite: true, pose: pose, cat: true)
+                XCTAssertGreaterThan(seq.frames.count, 1)
+            }
         }
+        XCTAssertFalse(box.roles.contains { $0.id == "fallback" || $0.name == "伴铃图标" })
+        XCTAssertEqual(Assets.fallbackName, "小紫")
+        XCTAssertEqual(Assets.fallbackImage?.width, 512)
         box.use("fallback")
-        XCTAssertEqual(Wardrobe(home, media: nil, defaults: prefs).activeID, "fallback")
+        XCTAssertEqual(box.activeID, box.defaultRole.id)
+        prefs.set("fallback", forKey: "characterID")
+        let reopened = Wardrobe(home, media: nil, defaults: prefs)
+        XCTAssertEqual(reopened.activeID, box.defaultRole.id)
+        XCTAssertEqual(prefs.string(forKey: "characterID"), box.defaultRole.id)
+    }
+
+    @MainActor func testOriginalFishIsShownOnlyOnceAndModifiedMediaStaysIndependent() throws {
+        let suite = "petbell.tests." + UUID().uuidString
+        let prefs = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { prefs.removePersistentDomain(forName: suite) }
+        let packs = Assets.resources.appendingPathComponent("精品角色")
+        let local = home.support.appendingPathComponent("Media")
+        let source = Assets.resources.appendingPathComponent("Fish")
+        let fileManager = FileManager.default
+        try fileManager.createDirectory(at: local, withIntermediateDirectories: true)
+        for name in Set(PetPose.allCases.flatMap(\.names)) {
+            try fileManager.copyItem(
+                at: source.appendingPathComponent(name + ".mov"),
+                to: local.appendingPathComponent(name + ".mov"))
+        }
+        guard RoleStore.directory(packs) else {
+            XCTAssertEqual(Wardrobe(home, media: local, defaults: prefs).activeID, "legacy")
+            return
+        }
+        let initial = Wardrobe(home, media: local, defaults: prefs)
+        XCTAssertEqual(initial.roles.filter { $0.name == "大肥鱼" }.map(\.id), ["fish"])
+        XCTAssertEqual(initial.activeID, "gemini")
+        for previous in ["legacy", "local-media"] {
+            prefs.set(previous, forKey: "characterID")
+            let migrated = Wardrobe(home, media: local, defaults: prefs)
+            XCTAssertEqual(migrated.activeID, "fish")
+            XCTAssertEqual(prefs.string(forKey: "characterID"), "fish")
+            XCTAssertEqual(migrated.active.origin, "内置 · 精品级")
+        }
+        let original = local.appendingPathComponent("写代码.mov")
+        var bytes = try Data(contentsOf: original)
+        bytes[bytes.count - 1] ^= 1
+        try bytes.write(to: original)
+        prefs.set("legacy", forKey: "characterID")
+        let custom = Wardrobe(home, media: local, defaults: prefs)
+        XCTAssertEqual(custom.activeID, "legacy")
+        XCTAssertEqual(custom.roles.filter { $0.name == "大肥鱼" }.count, 2)
+        XCTAssertEqual(custom.active.origin, "本地视频")
+    }
+
+    @MainActor func testGeminiImportAndBundledRoleKeepSeparateSelections() async throws {
+        let suite = "petbell.tests." + UUID().uuidString
+        let prefs = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { prefs.removePersistentDomain(forName: suite) }
+        let imported = try await store.install(fixture("小紫.png"), names: [])
+        prefs.set(imported.id, forKey: "characterID")
+        let box = Wardrobe(home, media: nil, defaults: prefs)
+        XCTAssertEqual(box.activeID, imported.id)
+        XCTAssertEqual(box.active.name, "小紫")
+        XCTAssertTrue(box.active.owned)
+        if RoleStore.directory(Assets.resources.appendingPathComponent("精品角色")) {
+            XCTAssertEqual(box.roles.filter { $0.name == imported.name }.count, 2)
+            box.use("gemini")
+            let reopened = Wardrobe(home, media: nil, defaults: prefs)
+            XCTAssertEqual(reopened.activeID, "gemini")
+            XCTAssertFalse(reopened.active.owned)
+            XCTAssertTrue(reopened.roles.contains { $0.id == imported.id && $0.owned })
+            reopened.use(imported.id)
+            reopened.select(imported.id)
+            reopened.remove(reopened.selected)
+            XCTAssertNil(reopened.issue)
+            XCTAssertEqual(reopened.activeID, "gemini")
+            XCTAssertEqual(reopened.selectedID, "gemini")
+            XCTAssertEqual(prefs.string(forKey: "characterID"), "gemini")
+        }
     }
 
     func testWebPManifestImportDoesNotRequirePrivateResources() async throws {
@@ -300,10 +417,10 @@ final class CharacterTests: XCTestCase {
         XCTAssertTrue(prefs.bool(forKey: "confirmAlerts"))
         XCTAssertEqual(prefs.integer(forKey: "height"), 201)
         prefs.set("unavailable", forKey: "characterID")
-        XCTAssertEqual(Wardrobe(home, media: temp, defaults: prefs).activeID, "fallback")
+        XCTAssertEqual(Wardrobe(home, media: temp, defaults: prefs).activeID, box.defaultRole.id)
         prefs.removeObject(forKey: "characterID")
         prefs.set(true, forKey: "fox")
-        XCTAssertEqual(Wardrobe(home, media: temp, defaults: prefs).activeID, "fallback")
+        XCTAssertEqual(Wardrobe(home, media: temp, defaults: prefs).activeID, box.defaultRole.id)
     }
 
     @MainActor func testSwitchDuringPendingConfirmationDoesNotAcknowledgeOrDismissIt() async throws {
@@ -319,7 +436,7 @@ final class CharacterTests: XCTestCase {
         XCTAssertEqual(model.balloon?.id, id)
         model.test(.completed)
         XCTAssertEqual(model.pose, .cheering)
-        model.wardrobe.use("fallback")
+        model.wardrobe.use(model.wardrobe.defaultRole.id)
         XCTAssertEqual(model.pose, .cheering)
         model.hideCurrent(ack: true)
         model.stop()

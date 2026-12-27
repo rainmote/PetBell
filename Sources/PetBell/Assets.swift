@@ -12,7 +12,7 @@ enum Assets {
         #endif
         return Bundle.main.resourceURL ?? Bundle.main.bundleURL.appendingPathComponent("Contents/Resources")
     }()
-    static let fallbackName = "伴铃图标"
+    static let fallbackName = BundledRole.initial.name
     static func locate(_ requested: String?, home: Home, explicit: Bool = false) -> URL? {
         let saved = requested.flatMap { $0.hasPrefix("/") ? URL(fileURLWithPath: $0) : nil }
         let library = home.support.appendingPathComponent("Media")
@@ -41,8 +41,26 @@ enum Assets {
         return files.isEmpty
             ? ["待机呼吸休闲.mov", "resting.mov"].map { root.appendingPathComponent($0) }.filter(localMovie) : files
     }
-    static let bell: CGImage? = {
-        let path = resources.appendingPathComponent("Bell.png")
+    // Collapse the old media directory only if its entire playable set is unchanged.
+    static func matchesFish(_ folder: URL, in packs: URL) -> Bool {
+        guard RoleStore.directory(folder) else { return false }
+        let original = packs.appendingPathComponent(BundledRole.fish.name)
+        guard
+            !PetPose.allCases.contains(where: {
+                localMovie(folder.appendingPathComponent($0.rawValue + ".mov"))
+            })
+        else { return false }
+        return Set(PetPose.allCases.flatMap(\.names)).allSatisfy { stem in
+            let movie = folder.appendingPathComponent(stem + ".mov")
+            let bundled = original.appendingPathComponent(stem + ".mov")
+            return localMovie(movie)
+                && FileManager.default.contentsEqual(atPath: movie.path, andPath: bundled.path)
+        }
+    }
+
+    // Decoding failures show the default character, never the application icon.
+    static let fallbackImage: CGImage? = {
+        let path = resources.appendingPathComponent("Gemini/6.webp")
         guard let source = CGImageSourceCreateWithURL(path as CFURL, nil) else { return nil }
         return CGImageSourceCreateImageAtIndex(source, 0, nil)
     }()

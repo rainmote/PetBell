@@ -137,6 +137,7 @@ struct CharacterLibrary: View {
         if unavailable { return "素材无法显示，已启用备用形象" }
         if inherited { return "沿用待机形象" }
         if role.canEdit { return pose == .resting ? "默认形象" : "已设置单独素材" }
+        if case .premium = role.source { return "内置精品动作" }
         return role.origin == "内置" ? "内置动作" : "角色自带动作"
     }
 
@@ -186,7 +187,7 @@ struct CharacterLibrary: View {
                 Button("移到废纸篓", role: .destructive) { wardrobe.remove(item) }
             } message: { item in
                 Text(
-                    "仅将伴铃保存的副本移到废纸篓，原文件会保留。" + (item.id == wardrobe.activeID ? "桌宠将切回\(Assets.fallbackName)。" : "")
+                    "仅将伴铃保存的副本移到废纸篓，原文件会保留。" + (item.id == wardrobe.activeID ? "桌宠将切回\(wardrobe.defaultRole.name)。" : "")
                 )
             }
             .alert(

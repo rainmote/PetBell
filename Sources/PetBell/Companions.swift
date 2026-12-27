@@ -4,6 +4,34 @@ import ImageIO
 import PetBellCore
 import UniformTypeIdentifiers
 
+enum PetPose: String, CaseIterable, Sendable {
+    case resting, busy, waiting, cheering, upset, wave, dragging, sleepy
+    var names: [String] {
+        switch self {
+        case .resting: return ["待机呼吸休闲", "东张西望", "待机呼吸休闲", "超大伸懒腰"]
+        case .busy: return ["写代码", "工作状态-忙碌点按", "轻快记录", "工作状态-思考冒泡", "工作状态-清点归档"]
+        case .waiting: return ["工作状态-原地踱步张望", "工作状态-思考冒泡"]
+        case .cheering: return ["工作状态-雀跃庆祝"]
+        case .upset: return ["工作状态-垂头叹气冒汗"]
+        case .wave: return ["点击回应-元气挥手", "点击回应-开心跃动"]
+        case .dragging: return ["被鼠标拖拽悬空反馈"]
+        case .sleepy: return ["睡觉-循环"]
+        }
+    }
+    var atlasFrames: (row: Int, count: Int, duration: Double) {
+        switch self {
+        case .resting: return (0, 6, 0.26)
+        case .busy: return (7, 6, 0.17)
+        case .waiting: return (6, 6, 0.23)
+        case .cheering: return (4, 5, 0.15)
+        case .upset: return (5, 8, 0.21)
+        case .wave: return (3, 4, 0.19)
+        case .dragging: return (1, 8, 0.12)
+        case .sleepy: return (0, 1, 1)
+        }
+    }
+}
+
 extension PetPose {
     var title: String {
         switch self {
@@ -61,6 +89,7 @@ struct Companion: Identifiable, Equatable, Sendable {
         case fallback
         case library(URL)
         case bundled(URL)
+        case premium([PetPose: [URL]])
         case imported(URL, Record)
     }
     struct Record: Codable, Equatable, Sendable {
@@ -87,6 +116,19 @@ struct Companion: Identifiable, Equatable, Sendable {
             name: folder.lastPathComponent == "Media" ? "大肥鱼" : shortLabel(folder.lastPathComponent),
             source: .library(folder))
     }
+    /// Only use complete, build-verified packs. Ignore unrelated files and preserve the import playlist order.
+    static func premium(id: String, name: String, in root: URL) -> Companion? {
+        let folder = root.appendingPathComponent(name, isDirectory: true)
+        guard RoleStore.directory(root), RoleStore.directory(folder) else { return nil }
+        var files: [String: URL] = [:]
+        for stem in Set(PetPose.allCases.flatMap(\.names)) {
+            let filename = stem + ".mov"
+            let url = folder.appendingPathComponent(filename)
+            guard CharacterImages.localVideo(url) else { return nil }
+            files[filename] = url
+        }
+        return Companion(id: id, name: name, source: .premium(RoleStore.matchedClips(files)))
+    }
     static func imported(_ folder: URL, _ record: Record) -> Companion {
         Companion(id: folder.lastPathComponent, name: record.name, source: .imported(folder, record))
     }
@@ -104,7 +146,7 @@ struct Companion: Identifiable, Equatable, Sendable {
     }
     var wide: Bool {
         switch source {
-        case .library: return true
+        case .library, .premium: return true
         case .imported(_, let record): return record.cropWide
         default: return false
         }
@@ -112,7 +154,7 @@ struct Companion: Identifiable, Equatable, Sendable {
     var format: Format {
         switch source {
         case .fallback, .bundled: return .sheet
-        case .library: return .actions
+        case .library, .premium: return .actions
         case .imported(_, let record): return record.clips.count > 1 ? .actions : record.format
         }
     }
@@ -120,6 +162,7 @@ struct Companion: Identifiable, Equatable, Sendable {
         switch source {
         case .fallback, .bundled: return "内置"
         case .library: return "本地视频"
+        case .premium: return "内置 · 精品级"
         case .imported: return format.title
         }
     }
@@ -141,6 +184,7 @@ struct Companion: Identifiable, Equatable, Sendable {
         case .fallback: return .fallback
         case .library(let url): return .movies(Assets.clips(url, pose: pose), wide: true)
         case .bundled(let url): return .sheet(url)
+        case .premium(let clips): return .movies(clips[pose] ?? [], wide: true)
         case .imported(let folder, let rec):
             let clips = rec.clips[pose.rawValue] ?? rec.clips[PetPose.resting.rawValue] ?? []
             let paths = clips.map { folder.appendingPathComponent($0) }
@@ -181,6 +225,7 @@ struct RoleStore: Sendable {
     static let maximumBytes = 512 * 1024 * 1024
     static let maxCount = 128
     static func isVideo(_ url: URL) -> Bool { videos.contains(url.pathExtension.lowercased()) }
+    static func byteLimit(_ url: URL) -> Int { (isVideo(url) ? 256 : 32) * 1024 * 1024 }
     static func clean(_ input: String) -> String {
         let filtered = input.unicodeScalars.prefix(256).filter {
             !$0.properties.isBidiControl && !CharacterSet.controlCharacters.contains($0)
@@ -321,6 +366,12 @@ struct RoleStore: Sendable {
             files[key] = asset
             if files.count > 2048 { throw RoleError.folder }
         }
+        let dictionary = matchedClips(files)
+        guard dictionary[.resting] != nil else { throw RoleError.folder }
+        return (base.lastPathComponent, false, dictionary)
+    }
+    /// Keep the same precedence and playlist order for import and the offline role checker.
+    static func matchedClips(_ files: [String: URL]) -> [PetPose: [URL]] {
         var dictionary: [PetPose: [URL]] = [:]
         for pose in PetPose.allCases {
             let names = [pose.rawValue, pose.title] + pose.aliases + pose.names
@@ -335,8 +386,7 @@ struct RoleStore: Sendable {
             }
             if !chosen.isEmpty { dictionary[pose] = chosen }
         }
-        guard dictionary[.resting] != nil else { throw RoleError.folder }
-        return (base.lastPathComponent, false, dictionary)
+        return dictionary
     }
     private static func copy(_ from: URL, into folder: URL, bytes: inout Int) throws -> URL {
         let ext = from.pathExtension.lowercased()
@@ -345,7 +395,7 @@ struct RoleStore: Sendable {
         }
         guard let (file, st) = LocalFile.regular(from) else { throw RoleError.unsafe }
         defer { try? file.close() }
-        let limit = (isVideo(from) ? 256 : 32) * 1024 * 1024
+        let limit = byteLimit(from)
         guard st.st_size > 0 else { throw RoleError.invalid }
         guard st.st_size <= limit, bytes <= maximumBytes - Int(st.st_size) else { throw RoleError.fileSize }
         let dest = folder.appendingPathComponent(UUID().uuidString + "." + ext)

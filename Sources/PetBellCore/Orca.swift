@@ -121,6 +121,7 @@ public struct OrcaTracker {
             var signal = Signal(
                 .orca, key, phase, run: run, label: title, conversation: conversation,
                 at: arrival, baseline: cold)
+            signal.replacesSession = switched
             if !starts && prev?.phase == phase { signal.namesOnly = true }
             events.append(signal)
         }

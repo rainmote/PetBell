@@ -226,4 +226,200 @@ final class ResilienceTests: XCTestCase {
         let over = await Command.read(URL(fileURLWithPath: "/usr/bin/yes"), [])
         XCTAssertNil(over)
     }
+
+    func testCodexApprovalAndUnrelatedOutput() throws {
+        var transcript = Transcript(.codex, fileID: "s")
+        transcript.parse(["type": "event_msg", "payload": ["type": "task_started", "turn_id": "r"]])
+        transcript.parse(["type": "event_msg", "payload": ["type": "exec_approval_request", "call_id": "a"]])
+        XCTAssertEqual(transcript.current?.phase, .waiting)
+        transcript.parse(["type": "response_item", "payload": ["type": "function_call_output", "call_id": "b"]])
+        XCTAssertEqual(transcript.current?.phase, .waiting)
+        transcript.parse(["type": "response_item", "payload": ["type": "function_call_output", "call_id": "a"]])
+        XCTAssertEqual(transcript.current?.phase, .working)
+    }
+
+    func testOverlappingCodexApprovalsAndTurnReset() {
+        var transcript = Transcript(.codex, fileID: "s")
+        func approval(_ kind: String, _ id: String) {
+            transcript.parse(["type": "event_msg", "payload": ["type": kind, "call_id": id]])
+        }
+        func output(_ id: String) {
+            transcript.parse([
+                "type": "response_item", "payload": ["type": "custom_tool_call_output", "call_id": id],
+            ])
+        }
+        approval("exec_approval_request", "one")
+        approval("apply_patch_approval_request", "two")
+        output("one")
+        output("one")
+        XCTAssertEqual(transcript.current?.phase, .waiting)
+        output("two")
+        XCTAssertEqual(transcript.current?.phase, .working)
+        approval("request_permissions", "stale")
+        transcript.parse(["type": "event_msg", "payload": ["type": "turn_started", "turn_id": "next"]])
+        approval("request_user_input", "current")
+        output("current")
+        XCTAssertEqual(transcript.current?.phase, .working)
+    }
+
+    func testDateParsingReusesBothPrecisionsWithoutChangingTimeZoneOrFallback() async {
+        let cases = [
+            ("2026-01-01T00:00:00Z", 1_767_225_600.0),
+            ("2026-01-01T08:00:00.125+08:00", 1_767_225_600.125),
+            ("2025-12-31T16:00:00-08:00", 1_767_225_600.0),
+            ("2026-01-01T25:00:00.000Z", 42.0),
+            ("2026-01-01T00:61:00Z", 42.0),
+            ("2026-01-01T00:00:62.123Z", 42.0),
+            ("bad timestamp", 42.0),
+            ("2026-01-01T00:00:00.375Z", 1_767_225_600.375),
+        ]
+        let fallback = Date(timeIntervalSince1970: 42)
+        await withTaskGroup(of: Bool.self) { group in
+            for _ in 0..<12 {
+                group.addTask {
+                    cases.allSatisfy { text, seconds in
+                        abs(eventDate(text, fallback: fallback).timeIntervalSince1970 - seconds) < 0.0001
+                    }
+                }
+            }
+            for await ok in group { XCTAssertTrue(ok) }
+        }
+    }
+
+    func testFastUTCMatchesLegacyOrderingToTheMillisecond() {
+        let original = ISO8601DateFormatter()
+        original.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        for i in 0..<1000 {
+            let value = "2026-12-26T12:34:56." + String(format: "%03d", i) + "Z"
+            XCTAssertEqual(eventDate(value, fallback: .distantPast), original.date(from: value))
+        }
+    }
+
+    func testClaudeExpiredFileIsDiscoveredAfterItBecomesActive() async throws {
+        let fm = FileManager.default, h = try home(), now = Date()
+        let folder = h.claude.appendingPathComponent("projects/test")
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        let file = folder.appendingPathComponent("session.jsonl")
+        let row = #"{"type":"user","sessionId":"active","uuid":"input"}"# + "\n"
+        try Data(row.utf8).write(to: file)
+        try fm.setAttributes([.modificationDate: now.addingTimeInterval(-37 * 3600)], ofItemAtPath: file.path)
+        let feed = JournalFeed(h, source: .claude)
+        let old = await feed.tick(now: now, discoverNew: true).0
+        XCTAssertTrue(old.isEmpty)
+        try fm.setAttributes([.modificationDate: now], ofItemAtPath: file.path)
+        let active = await feed.tick(now: now, discoverNew: true).0
+        XCTAssertEqual(active.map(\.phase), [.working])
+        XCTAssertEqual(active.first?.key.session, "active")
+    }
+
+    func testClaudeDiscoveryFiltersLinksAndDirectoriesBeforeSelectingNewest96() async throws {
+        let fm = FileManager.default, h = try home(), now = Date()
+        let projects = h.claude.appendingPathComponent("projects")
+        let folder = projects.appendingPathComponent("test")
+        let external = h.root.appendingPathComponent("outside")
+        for dir in [folder, external, folder.appendingPathComponent("folder.jsonl")] {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        func write(_ file: URL, _ id: String, age: Int) throws {
+            let row: Object = [
+                "type": "user", "sessionId": id, "uuid": "run", "timestamp": now.timeIntervalSince1970,
+            ]
+            try (JSONSerialization.data(withJSONObject: row) + Data([10])).write(to: file)
+            let stamp = now.addingTimeInterval(-Double(age))
+            try fm.setAttributes([.modificationDate: stamp], ofItemAtPath: file.path)
+        }
+        let target = external.appendingPathComponent("external.jsonl")
+        try write(target, "external", age: 0)
+        try fm.createSymbolicLink(at: projects.appendingPathComponent("folder-link"), withDestinationURL: external)
+        try fm.createSymbolicLink(at: folder.appendingPathComponent("file-link.jsonl"), withDestinationURL: target)
+        for i in 1...100 {
+            try write(folder.appendingPathComponent("\(i).jsonl"), String(i), age: i)
+        }
+        let feed = JournalFeed(h, source: .claude)
+        let (events, info) = await feed.tick(now: now, discoverNew: true)
+        XCTAssertEqual(info.state, .active)
+        XCTAssertEqual(events.count, 96)
+        XCTAssertEqual(Set(events.map(\.key.session)), Set((1...96).map(String.init)))
+        XCTAssertTrue(events.allSatisfy(\.baseline))
+        let repeated = await feed.tick(now: now, discoverNew: true).0
+        XCTAssertTrue(repeated.isEmpty)
+    }
+
+    func testRenamedLiveJournalContinuesPartialOutputWithoutRepeatingApproval() async throws {
+        let fm = FileManager.default, h = try home()
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "en_US_POSIX")
+        fmt.dateFormat = "yyyy/MM/dd"
+        let folder = h.codex.appendingPathComponent("sessions/\(fmt.string(from: Date()))")
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        let feed = JournalFeed(h, source: .codex)
+        _ = await feed.tick()
+        let now = Date()
+        func line(_ type: String, _ payload: Object) throws -> Data {
+            let row: Object = ["type": type, "timestamp": now.timeIntervalSince1970, "payload": payload]
+            return try JSONSerialization.data(withJSONObject: row) + Data([10])
+        }
+        let before = folder.appendingPathComponent("before.jsonl")
+        let after = folder.appendingPathComponent("after.jsonl")
+        var data = try line("session_meta", ["id": "s", "originator": "Codex Desktop"])
+        data += try line("event_msg", ["type": "task_started", "turn_id": "r"])
+        data += try line("event_msg", ["type": "exec_approval_request", "call_id": "one"])
+        let output = try line("response_item", ["type": "function_call_output", "call_id": "one"])
+        try (data + output.prefix(12)).write(to: before)
+        let initial = await feed.tick(discoverNew: true).0
+        XCTAssertEqual(initial.map(\.phase), [.working, .waiting])
+        let writer = try FileHandle(forWritingTo: before)
+        defer { try? writer.close() }
+        try writer.seekToEnd()
+        try fm.moveItem(at: before, to: after)
+        let moved = await feed.tick(discoverNew: true).0
+        XCTAssertTrue(moved.isEmpty)
+        try writer.write(contentsOf: output.dropFirst(12))
+        let resumed = await feed.tick().0
+        XCTAssertEqual(resumed.map(\.phase), [.working])
+        XCTAssertEqual(resumed.first?.key.session, "s")
+        XCTAssertEqual(resumed.first?.run, "r")
+    }
+
+    func testRenamedCodexJournalDoesNotDropWait() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("petbell-rotation-\(UUID())")
+        defer { try? fm.removeItem(at: root) }
+        let home = Home(root: root, env: [:])
+        let now = Date()
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "en_US_POSIX")
+        fmt.dateFormat = "yyyy/MM/dd"
+        let dir = home.codex.appendingPathComponent("sessions/\(fmt.string(from: now))")
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        let old = dir.appendingPathComponent("before.jsonl")
+        let new = dir.appendingPathComponent("after.jsonl")
+        let feed = JournalFeed(home, source: .codex)
+        func line(_ kind: String, _ payload: Object) throws -> Data {
+            let record: Object = ["type": kind, "timestamp": now.timeIntervalSince1970 - 10, "payload": payload]
+            return try JSONSerialization.data(withJSONObject: record) + Data([10])
+        }
+        let meta = try line("session_meta", ["id": "s", "originator": "Codex Desktop"])
+        let started = try line("event_msg", ["type": "task_started", "turn_id": "r"])
+        let ask = try line(
+            "response_item", ["type": "function_call", "name": "request_user_input", "call_id": "ask"])
+        try (meta + started + ask).write(to: old)
+        var ledger = Ledger()
+        for event in await feed.tick().0 { ledger.push(event) }
+        XCTAssertEqual(ledger.active.first?.phase, .waiting)
+        try fm.moveItem(at: old, to: new)
+        let changed = await feed.tick(discoverNew: true).0
+        for event in changed { ledger.push(event) }
+        XCTAssertEqual(ledger.active.first?.phase, .waiting, "Events were \(changed.map(\.phase))")
+        for event in await feed.tick(discoverNew: true).0 { ledger.push(event) }
+        XCTAssertEqual(ledger.active.count, 1)
+        // Copy-and-delete changes the inode but still refers to the same session.
+        try fm.copyItem(at: new, to: old)
+        try fm.removeItem(at: new)
+        for event in await feed.tick(discoverNew: true).0 { ledger.push(event) }
+        XCTAssertEqual(ledger.active.first?.phase, .waiting)
+        try fm.removeItem(at: old)
+        for event in await feed.tick(discoverNew: true).0 { ledger.push(event) }
+        XCTAssertTrue(ledger.active.isEmpty)
+    }
 }

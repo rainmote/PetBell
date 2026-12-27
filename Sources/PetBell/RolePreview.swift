@@ -51,7 +51,7 @@
             let video = MediaView(frame: NSRect(x: 0, y: 0, width: 192, height: 208))
             var fallback = false
             video.onFallback = { fallback = $0 }
-            for item in box.roles where item.id != "fallback" {
+            for item in box.roles {
                 for pose in PetPose.allCases {
                     video.set(pose, role: item)
                     try? await Task.sleep(nanoseconds: 460_000_000)

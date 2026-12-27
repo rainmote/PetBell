@@ -66,22 +66,31 @@ public actor Inbox {
     private var heartbeat = Date.distantPast
     private let fm = FileManager.default
     private let owner = Data(UUID().uuidString.utf8)
+    // A feed can restart before the previous reader has returned. Keep the
+    // owner check and removal atomic with respect to the new heartbeat.
+    private static let markerLock = NSLock()
     public init(_ home: Home) { self.home = home }
     public var listening: Bool { heartbeat != .distantPast }
     public nonisolated func retire() {
         let marker = home.inbox.appendingPathComponent(".listening")
-        if LocalFile.read(marker, max: 128) == owner { unlink(marker.path) }
+        Self.markerLock.withLock {
+            if LocalFile.read(marker, max: 128) == owner { unlink(marker.path) }
+        }
     }
     public func stop() {
         retire()
         heartbeat = .distantPast
     }
     public func read(now: Date = Date()) -> [Signal] {
+        guard !Task.isCancelled else { return [] }
         if abs(now.timeIntervalSince(heartbeat)) > 25 {
             do {
                 try LocalFile.privateFolder(home.support)
                 try LocalFile.privateFolder(home.inbox)
-                try LocalFile.write(owner, to: home.inbox.appendingPathComponent(".listening"))
+                try Self.markerLock.withLock {
+                    try Task.checkCancellation()
+                    try LocalFile.write(owner, to: home.inbox.appendingPathComponent(".listening"))
+                }
                 heartbeat = now
             } catch { return [] }
         }
@@ -97,6 +106,7 @@ public actor Inbox {
                 at: home.inbox, includingPropertiesForKeys: [.fileSizeKey, .isSymbolicLinkKey],
                 options: .skipsHiddenFiles)) ?? []
         for f in files where f.lastPathComponent.hasPrefix("signal-") && f.pathExtension == "json" {
+            guard !Task.isCancelled else { return [] }
             guard let a = try? f.resourceValues(forKeys: [.fileSizeKey, .isSymbolicLinkKey]),
                 a.isSymbolicLink == false, (a.fileSize ?? 1_000_000) < 8192
             else { continue }

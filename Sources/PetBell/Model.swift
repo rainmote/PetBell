@@ -4,35 +4,8 @@ import ServiceManagement
 import SwiftUI
 import UserNotifications
 
-enum PetPose: String, CaseIterable, Sendable {
-    case resting, busy, waiting, cheering, upset, wave, dragging, sleepy
-    var names: [String] {
-        switch self {
-        case .resting: return ["待机呼吸休闲", "东张西望", "待机呼吸休闲", "超大伸懒腰"]
-        case .busy: return ["写代码", "工作状态-忙碌点按", "轻快记录", "工作状态-思考冒泡", "工作状态-清点归档"]
-        case .waiting: return ["工作状态-原地踱步张望", "工作状态-思考冒泡"]
-        case .cheering: return ["工作状态-雀跃庆祝"]
-        case .upset: return ["工作状态-垂头叹气冒汗"]
-        case .wave: return ["点击回应-元气挥手", "点击回应-开心跃动"]
-        case .dragging: return ["被鼠标拖拽悬空反馈"]
-        case .sleepy: return ["睡觉-循环"]
-        }
-    }
-    var atlasFrames: (row: Int, count: Int, duration: Double) {
-        switch self {
-        case .resting: return (0, 6, 0.26)
-        case .busy: return (7, 6, 0.17)
-        case .waiting: return (6, 6, 0.23)
-        case .cheering: return (4, 5, 0.15)
-        case .upset: return (5, 8, 0.21)
-        case .wave: return (3, 4, 0.19)
-        case .dragging: return (1, 8, 0.12)
-        case .sleepy: return (0, 1, 1)
-        }
-    }
-}
 struct Balloon: Identifiable {
-    let id = UUID()
+    var id = UUID()
     var title: String
     var sub: String
     var phase: Phase
@@ -101,7 +74,7 @@ final class PetModel: ObservableObject {
     let history: HistoryStore?
     let historyIO = DispatchQueue(label: "io.petbell.history", qos: .utility)
     var t3Feed: T3Live?
-    var refreshEpoch = 0
+    var refreshEpoch = 0 { didSet { orcaDelay?.cancel() } }
     var refreshWindow: Task<Void, Never>?
     var scheduledWake: Task<Void, Never>?
     var choosingNotifications = false
@@ -190,20 +163,22 @@ final class PetModel: ObservableObject {
     private var delayed = [Key: Task<Void, Never>]()
     private var later: Task<Void, Never>?
     private var transient = 0
-    private var began = Date()
+    private var listeningSince = [Source: Date]()
     private var lastSound = Date.distantPast
     private var burst = [Notice]()
     private var pendingSound: NSSound?
     var notificationTargets = [String: Key]()
-    private var polling = [Task<Void, Never>]()
+    private var maintenanceTask: Task<Void, Never>?
+    private var feedTasks = [Source: Task<Void, Never>]()
+    private var inboxTask: Task<Void, Never>?
+    private var orcaFeed: OrcaFeed?
+    private var orcaDelay: Task<Void, Never>?
     private var journals = [Source: JournalFeed]()
-    private var journalTasks = [Source: Task<Void, Never>]()
     private var monitors = [Source: JournalChanges]()
     private var inbox: Inbox?
     private var overridePose: PetPose?
     private var lastPoseChange = Date()
-    private var lastCleanup = Date()
-    private var sourceEpoch: [Source: Int] = [:]
+    private var t3Generation = 0
     private var pluginHeard = Date.distantPast
     private var orcaLookup: Task<Void, Never>?
 
@@ -304,6 +279,7 @@ final class PetModel: ObservableObject {
         serviceIssues = hooks.filter { !config.operational($0) }
     }
     func toggle(_ src: Source, _ new: Bool) {
+        guard enabled.contains(src) != new else { return }
         if new {
             enabled.insert(src)
             links[src] = FeedInfo(.ready, "正在检测")
@@ -324,15 +300,16 @@ final class PetModel: ObservableObject {
             ledger.remove(src)
             running = ledger.active
             if balloon?.source == src { hideCurrent() }
+            if burst.contains(where: { $0.row.source == src }) {
+                burst.removeAll { $0.row.source == src }
+                redrawBurst()
+            }
             for k in Array(delayed.keys) where k.source == src { delayed.removeValue(forKey: k)?.cancel() }
         }
-        sourceEpoch[src, default: 0] += 1
-        if !polling.isEmpty {
-            if src == .codex || src == .claude {
-                manageJournal(src)
-                if !preview { syncHooks() }
-            }
-            if src == .t3 && !new, let live = t3Feed { Task { await live.stop() } }
+        if maintenanceTask != nil {
+            configureFeed(src)
+            configureInbox()
+            if !preview && (src == .codex || src == .claude) { syncHooks() }
         }
         save("off." + src.rawValue, !new)
     }
@@ -359,15 +336,32 @@ final class PetModel: ObservableObject {
                 refreshNoticeNames(current)
                 if balloon?.target == current.id && balloon?.phase == current.phase { refreshBalloonNames() }
             }
-            if old?.serial != current?.serial || renamed {
-                changed = true
+            let detailChanged = old?.signal.detail != current?.signal.detail
+            if old?.serial != current?.serial || renamed || detailChanged { changed = true }
+            if detailChanged, let current, current.phase == .waiting,
+                balloon?.pinned == true, balloon?.target == current.id
+            {
+                balloon?.title = current.source.name + " · " + caption(current)
             }
             if old?.serial != current?.serial {
-                if current?.phase != .waiting {
+                // Keep the original deadline only when refining the result of this same turn.
+                if let old, let current, old.phase.terminal && current.phase.terminal,
+                    old.signal.run == current.signal.run
+                {
+                    if !old.signal.run.isEmpty { reconcileEnding(from: old, to: current) }
+                    if current.phase == .cancelled { delayed.removeValue(forKey: s.key)?.cancel() }
+                } else {
+                    delayed.removeValue(forKey: s.key)?.cancel()
+                }
+                if old?.phase == .waiting, current?.phase == .waiting, balloon?.target == s.key,
+                    balloon?.pinned == true
+                {
+                    balloon = nil
+                }
+                if current?.phase != .waiting || old?.phase == .waiting {
                     acknowledged.removeValue(forKey: s.key)
                     removeWaitNotification(s.key)
                 }
-                if current?.phase.attention != true { delayed.removeValue(forKey: s.key)?.cancel() }
             }
             guard let note else { continue }
             queue(note)
@@ -428,7 +422,10 @@ final class PetModel: ObservableObject {
             return
         }
         guard let target = current.target else { return }
-        let row = ledger.row(target) ?? recent.first { $0.id == current.noticeID }?.row
+        // A reused pane may already be showing another session in the ledger.
+        let row =
+            recent.first { $0.id == current.noticeID }?.row
+            ?? burst.first { $0.id == current.noticeID }?.row ?? ledger.row(target)
         let text = row.map { names($0) }
         current.sub = text?.primary ?? "点这里返回应用"
         current.project = text?.project
@@ -452,6 +449,9 @@ final class PetModel: ObservableObject {
         }
         for i in glanceOverflow.indices {
             if let replacement = updated(glanceOverflow[i]) { glanceOverflow[i] = replacement }
+        }
+        for i in burst.indices {
+            if let replacement = updated(burst[i]) { burst[i] = replacement }
         }
     }
     func caption(_ row: Row) -> String {
@@ -480,31 +480,82 @@ final class PetModel: ObservableObject {
             let now = Date()
             if balloon?.phase.terminal != true || balloon?.demo == true { burst.removeAll() }
             burst.removeAll { now.timeIntervalSince($0.at) > 4 || $0.row.id == row.id }
-            burst.append(Notice(row, at: now))
-            let duration: Double = waiting.isEmpty ? 8 : 4
-            if burst.count > 1 {
-                let errors = burst.filter { $0.row.phase == .failed }.count
-                let summary = errors > 0 ? "\(burst.count) 项结束，\(errors) 项出错" : "\(burst.count) 项任务已结束"
-                var sources = [Source]()
-                for item in burst.reversed() where !sources.contains(item.row.source) {
-                    sources.append(item.row.source)
-                }
-                let subtitle: String
-                switch sources.count {
-                case 1: subtitle = sources[0].name + " · 查看动态"
-                case 2: subtitle = sources.map(\.name).joined(separator: "、")
-                default: subtitle = "\(sources.count) 个应用 · 查看动态"
-                }
-                show(
-                    Balloon(
-                        title: summary, sub: subtitle,
-                        phase: errors > 0 ? .failed : .ended, representedSources: sources), seconds: duration)
-            } else {
-                show(b, seconds: duration)
-            }
+            burst.append(Notice(row, at: now, id: noticeID ?? UUID()))
+            show(burst.count > 1 ? burstSummary() : b, seconds: waiting.isEmpty ? 8 : 4)
         }
         playSound(row.phase)
         if messages && !preview { sendNotification(b, row: row) }
+    }
+    private func burstSummary() -> Balloon {
+        let errors = burst.filter { $0.row.phase == .failed }.count
+        let summary = errors > 0 ? "\(burst.count) 项结束，\(errors) 项出错" : "\(burst.count) 项任务已结束"
+        var sources = [Source]()
+        for item in burst.reversed() where !sources.contains(item.row.source) {
+            sources.append(item.row.source)
+        }
+        let subtitle: String
+        switch sources.count {
+        case 1: subtitle = sources[0].name + " · 查看动态"
+        case 2: subtitle = sources.map(\.name).joined(separator: "、")
+        default: subtitle = "\(sources.count) 个应用 · 查看动态"
+        }
+        return Balloon(
+            title: summary, sub: subtitle, phase: errors > 0 ? .failed : .ended, representedSources: sources)
+    }
+
+    // Keep the original dismissal deadline and never replay the sound or notification.
+    private func redrawBurst() {
+        guard let shown = balloon, shown.phase.terminal, !shown.demo else { return }
+        guard let item = burst.first else {
+            hideCurrent()
+            return
+        }
+        var replacement: Balloon
+        if burst.count > 1 {
+            replacement = burstSummary()
+        } else {
+            let row = recent.first { $0.id == item.id }?.row ?? item.row
+            replacement = announcement(row)
+            replacement.noticeID = item.id
+        }
+        replacement.id = shown.id
+        balloon = replacement
+    }
+
+    // The CLI can emit "done" before the plug-in learns its outcome. Once
+    // the debounce has fired, amend exactly that notice and retain visit state.
+    private func reconcileEnding(from old: Row, to current: Row) {
+        func matches(_ item: Notice) -> Bool {
+            item.row.id == old.id && item.row.serial == old.serial
+        }
+        func corrected(_ item: Notice) -> Notice {
+            var row = current
+            row.signal.at = item.row.at
+            return Notice(row, at: item.at, id: item.id, opened: item.opened)
+        }
+        if let index = recent.firstIndex(where: matches) {
+            let saved = recent[index]
+            retractNotification(saved.id.uuidString)
+            if current.phase == .cancelled {
+                recent.remove(at: index)
+                unread.remove(saved.id)
+            } else {
+                recent[index] = corrected(saved)
+            }
+            persistHistory()
+        }
+        if current.phase != .completed {
+            for item in glanceOverflow where matches(item) { retractNotification(item.id.uuidString) }
+            glanceOverflow.removeAll(where: matches)
+        }
+        if let index = burst.firstIndex(where: matches) {
+            if current.phase == .cancelled {
+                burst.remove(at: index)
+            } else {
+                burst[index] = corrected(burst[index])
+            }
+            redrawBurst()
+        }
     }
     func playSound(_ phase: Phase) {
         guard sounds, !preview, Date().timeIntervalSince(lastSound) > 1.15 else { return }
@@ -533,7 +584,9 @@ final class PetModel: ObservableObject {
                 acknowledged[$0.id] != $0.serial && (includePending || delayed[$0.id] == nil)
             })
         else { return }
-        show(announcement(row), seconds: nil)
+        var restored = announcement(row)
+        restored.noticeID = recent.first { $0.row.id == row.id && $0.row.serial == row.serial }?.id
+        show(restored, seconds: nil)
     }
     func hideCurrent(ack: Bool = false) {
         if ack, let key = balloon?.target {
@@ -666,16 +719,19 @@ final class PetModel: ObservableObject {
         scheduledWake?.cancel()
         refreshWindow?.cancel()
         accessCheck?.cancel()
-        journalTasks.values.forEach { $0.cancel() }
+        maintenanceTask?.cancel()
+        maintenanceTask = nil
+        feedTasks.values.forEach { $0.cancel() }
+        feedTasks.removeAll()
+        listeningSince.removeAll()
         journals.removeAll()
-        journalTasks.removeAll()
         monitors.removeAll()
-        inbox?.retire()
-        inbox = nil
+        orcaDelay?.cancel()
+        orcaDelay = nil
+        orcaFeed = nil
+        stopInbox()
         t3Feed = nil
         historyIO.sync {}
-        polling.forEach { $0.cancel() }
-        polling = []
         delayed.values.forEach { $0.cancel() }
         delayed.removeAll()
         later?.cancel()
@@ -684,19 +740,21 @@ final class PetModel: ObservableObject {
 }
 
 extension PetModel {
-    private func watch(_ delay: UInt64) async {
+    private static func watch(_ delay: UInt64) async {
         try? await Task.sleep(nanoseconds: delay * 1_000_000)
     }
     func start() {
-        guard !preview, !setupPending, polling.isEmpty else { return }
+        guard !preview, !setupPending, maintenanceTask == nil else { return }
         updateSystemStatus()
         startFeeds()
     }
     #if DEBUG
+        var activeFeedSources: Set<Source> { Set(feedTasks.keys) }
+        var checkingInbox: Bool { inboxTask != nil }
         func startTestJournals() {
             let tmp = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().path
             guard preview, home.root.resolvingSymlinksInPath().path.hasPrefix(tmp + "/"),
-                home.root.lastPathComponent.hasPrefix("petbell-flow-"), polling.isEmpty
+                home.root.lastPathComponent.hasPrefix("petbell-flow-"), maintenanceTask == nil
             else { return }
             enabled = [.codex, .claude]
             startFeeds()
@@ -705,191 +763,203 @@ extension PetModel {
     func rescanJournals() {
         for monitor in monitors.values { monitor.requestScan() }
     }
-    private func manageJournal(_ source: Source) {
-        journalTasks.removeValue(forKey: source)?.cancel()
-        journals.removeValue(forKey: source)
-        monitors.removeValue(forKey: source)
+    private func startFeeds() {
+        // Allow hooks emitted during startup. Subsequent re-enables must not replay
+        // events left in the shared inbox while this specific source was disabled.
+        let startup = Date().addingTimeInterval(-1)
+        for source in Source.allCases { configureFeed(source, since: startup) }
+        configureInbox()
+        // Snooze expiry and history retention still work in pet-only mode.
+        maintenanceTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(30), tolerance: .seconds(1))
+                guard !Task.isCancelled, let self else { return }
+                self.maintain()
+            }
+        }
+    }
+    private func maintain() {
+        resumeIfDue()
+        trimHistory()
+        ledger.trim()
+        if !running.isEmpty { running = ledger.active }
+        acknowledged = acknowledged.filter { ledger.row($0.key)?.phase == .waiting }
+        if let b = balloon, b.pinned, let k = b.target, ledger.row(k)?.phase != .waiting { hideCurrent() }
+        if orcaPush && Date().timeIntervalSince(pluginHeard) > 120 { orcaPush = false }
+        layout?()
+    }
+    // A disabled source owns no poll loop, watchers or outstanding CLI command.
+    // Starting again creates a new adapter and takes a fresh silent baseline.
+    private func configureFeed(_ source: Source, since: Date = Date()) {
+        feedTasks.removeValue(forKey: source)?.cancel()
         guard enabled.contains(source) else {
             infoOff(source)
+            listeningSince.removeValue(forKey: source)
+            switch source {
+            case .codex, .claude:
+                journals.removeValue(forKey: source)
+                monitors.removeValue(forKey: source)
+            case .orca:
+                orcaDelay?.cancel()
+                orcaDelay = nil
+                orcaFeed = nil
+            case .t3: t3Feed = nil
+            case .openDesign: break
+            }
             return
         }
+        listeningSince[source] = since
+        switch source {
+        case .codex, .claude: startJournal(source)
+        case .openDesign: startOpenDesign()
+        case .t3: startT3()
+        case .orca: startOrca()
+        }
+    }
+    private func startJournal(_ source: Source) {
         let monitor = JournalChanges(home, source: source)
         let observer = JournalFeed(home, source: source, notify: monitor.notifier)
         journals[source] = observer
         monitors[source] = monitor
-        let epoch = sourceEpoch[source, default: 0]
-        journalTasks[source] = Task { [weak self] in
+        feedTasks[source] = Task { [weak self] in
             for await change in monitor.changes {
                 guard !Task.isCancelled else { return }
                 let (events, link) = await observer.tick(discoverNew: change == .directory)
-                guard let self, !Task.isCancelled, epoch == self.sourceEpoch[source, default: 0] else { return }
+                guard let self, !Task.isCancelled else { return }
                 self.info(source, link)
                 self.accept(events)
-                await self.watch(100)
+                await Self.watch(100)
             }
         }
     }
-    private func startFeeds() {
-        began = Date()
-        manageJournal(.codex)
-        manageJournal(.claude)
-        let t3 = T3Live(home) { [weak self] events, link in
-            await self?.takeT3(events, link)
-        }
-        t3Feed = t3
+    private func startOpenDesign() {
         let design = OpenDesignFeed(home)
-        polling.append(
-            Task { [weak self] in
-                var epoch = 0, refresh = -1
-                while !Task.isCancelled, let self {
-                    if self.sourceEpoch[.openDesign, default: 0] != epoch {
-                        epoch = self.sourceEpoch[.openDesign, default: 0]
-                        await design.reset()
-                    }
-                    guard self.enabled.contains(.openDesign) else {
-                        self.infoOff(.openDesign)
-                        await self.watch(800)
-                        continue
-                    }
-                    let online = !NSRunningApplication.runningApplications(
-                        withBundleIdentifier: "io.open-design.desktop"
-                    ).isEmpty
-                    let force = refresh != self.refreshEpoch
-                    refresh = self.refreshEpoch
-                    let (signals, link) = await design.tick(appRunning: online, force: force)
-                    guard !Task.isCancelled else { return }
-                    guard self.sourceEpoch[.openDesign, default: 0] == epoch else { continue }
-                    self.info(.openDesign, link)
-                    self.accept(signals)
-                    self.restoreDesignCompletions(signals)
-                    await self.watch(online ? 370 : 1600)
+        feedTasks[.openDesign] = Task { [weak self] in
+            var refresh = -1
+            while !Task.isCancelled, let self {
+                let online = !NSRunningApplication.runningApplications(
+                    withBundleIdentifier: "io.open-design.desktop"
+                ).isEmpty
+                let force = refresh != self.refreshEpoch
+                refresh = self.refreshEpoch
+                let (signals, link) = await design.tick(appRunning: online, force: force)
+                guard !Task.isCancelled else { return }
+                self.info(.openDesign, link)
+                self.accept(signals)
+                self.restoreDesignCompletions(signals)
+                await Self.watch(online ? 370 : 1600)
+            }
+        }
+    }
+    private func startT3() {
+        t3Generation &+= 1
+        let generation = t3Generation
+        let live = T3Live(home) { [weak self] events, link in
+            await self?.takeT3(events, link, generation: generation)
+        }
+        t3Feed = live
+        feedTasks[.t3] = Task { [weak self] in
+            while !Task.isCancelled, let self {
+                await live.tick(allowWebsocket: self.useWS)
+                await Self.watch(880)
+            }
+            await live.stop()
+        }
+    }
+    private func startOrca() {
+        let orca = OrcaFeed()
+        orcaFeed = orca
+        feedTasks[.orca] = Task { [weak self] in
+            var failures = 0, busy = false
+            while !Task.isCancelled, let self {
+                let lastRefresh = self.refreshEpoch
+                let appRunning = !NSRunningApplication.runningApplications(
+                    withBundleIdentifier: "com.stablyai.orca"
+                ).isEmpty
+                guard let path = self.home.cli(.orca) else {
+                    self.info(.orca, FeedInfo(.offline, "未找到 Orca CLI"))
+                    await self.waitForOrca(6000, refresh: lastRefresh)
+                    continue
                 }
-            })
-        let incoming = Inbox(home), orca = OrcaFeed()
-        inbox = incoming
-        polling.append(
-            Task { [weak self] in
-                var epoch = 0
-                while !Task.isCancelled, let self {
-                    if epoch != self.sourceEpoch[.t3, default: 0] {
-                        epoch = self.sourceEpoch[.t3, default: 0]
-                        await t3.stop()
-                    }
-                    if self.enabled.contains(.t3) {
-                        await t3.tick(allowWebsocket: self.useWS)
-                    } else {
-                        self.infoOff(.t3)
-                    }
-                    await self.watch(880)
-                }
-                await t3.stop()
-            })
-        polling.append(
-            Task { [weak self] in
-                var epoch = 0, lastRefresh = 0
-                var failures = 0, busy = false
-                while !Task.isCancelled, let self {
-                    if epoch != self.sourceEpoch[.orca, default: 0] {
-                        epoch = self.sourceEpoch[.orca, default: 0]
+                guard appRunning else {
+                    if self.links[.orca]?.state == .active || self.links[.orca]?.state == .warning
+                        || self.running.contains(where: { $0.source == .orca })
+                    {
+                        self.ledger.remove(.orca)
+                        self.running = self.ledger.active
+                        if self.balloon?.source == .orca { self.hideCurrent() }
                         await orca.reset()
+                        guard !Task.isCancelled else { return }
                         busy = false
                     }
-                    lastRefresh = self.refreshEpoch
-                    guard self.enabled.contains(.orca) else {
-                        self.infoOff(.orca)
-                        await self.watch(900)
-                        continue
-                    }
-                    let appRunning = !NSRunningApplication.runningApplications(
-                        withBundleIdentifier: "com.stablyai.orca"
-                    ).isEmpty
-                    guard let path = self.home.cli(.orca) else {
-                        self.info(.orca, FeedInfo(.offline, "未找到 Orca CLI"))
-                        await self.waitForOrca(6000, refresh: lastRefresh, epoch: epoch)
-                        continue
-                    }
-                    guard appRunning else {
-                        if self.links[.orca]?.state == .active || self.links[.orca]?.state == .warning
-                            || self.running.contains(where: { $0.source == .orca })
-                        {
-                            self.ledger.remove(.orca)
-                            self.running = self.ledger.active
-                            if self.balloon?.source == .orca { self.hideCurrent() }
-                            await orca.reset()
-                            busy = false
-                        }
-                        self.info(.orca, FeedInfo(.ready, "已识别 · 等待启动"))
-                        await self.waitForOrca(2400, refresh: lastRefresh, epoch: epoch)
-                        continue
-                    }
-                    let data = await Command.read(path, OrcaFeed.arguments, timeout: 3)
-                    if Task.isCancelled || epoch != self.sourceEpoch[.orca, default: 0] { continue }
-                    if let data, let sample = await orca.sample(data) {
-                        guard !Task.isCancelled else { return }
-                        if epoch != self.sourceEpoch[.orca, default: 0] { continue }
-                        busy = sample.busy
-                        self.info(.orca, FeedInfo(.active, self.orcaPush ? "实时插件与 CLI 校验" : "聊天与终端 · CLI 监听"))
-                        self.accept(sample.events)
-                        failures = 0
-                    } else {
-                        failures += 1
-                        if failures >= 2 { self.info(.orca, FeedInfo(.warning, "连接重试中")) }
-                    }
-                    await self.waitForOrca(
-                        failures > 0 ? 3200 : self.orcaPush ? 5000 : busy ? 1050 : 1900,
-                        refresh: lastRefresh, epoch: epoch)
+                    self.info(.orca, FeedInfo(.ready, "已识别 · 等待启动"))
+                    await self.waitForOrca(2400, refresh: lastRefresh)
+                    continue
                 }
-            })
-        polling.append(
-            Task { [weak self] in
-                while !Task.isCancelled, let self {
-                    let activeSources = self.enabled.intersection([.orca, .codex, .claude])
-                    if activeSources.isEmpty, await incoming.listening { await incoming.stop() }
-                    let updates = activeSources.isEmpty ? [] : await incoming.read()
-                    if Task.isCancelled { break }
-                    for event in updates {
-                        guard self.enabled.contains(event.source), event.at >= self.began.addingTimeInterval(-1)
-                        else { continue }
-                        if event.source == .orca {
-                            if !self.orcaPush { self.orcaPush = true }
-                            self.pluginHeard = Date()
-                            self.lastHook[.orca] = Date()
-                            if let merged = await orca.push(event), !Task.isCancelled {
-                                self.accept([merged])
-                                if merged.conversation?.isEmpty != false && self.expanded
-                                    && self.showConversationNames
-                                {
-                                    self.lookupOrcaNames(orca)
-                                }
+                let data = await Command.read(path, OrcaFeed.arguments, timeout: 3)
+                guard !Task.isCancelled else { return }
+                if let data, let sample = await orca.sample(data) {
+                    guard !Task.isCancelled else { return }
+                    busy = sample.busy
+                    self.info(.orca, FeedInfo(.active, self.orcaPush ? "实时插件与 CLI 校验" : "聊天与终端 · CLI 监听"))
+                    self.accept(sample.events)
+                    failures = 0
+                } else {
+                    guard !Task.isCancelled else { return }
+                    failures += 1
+                    if failures >= 2 { self.info(.orca, FeedInfo(.warning, "连接重试中")) }
+                }
+                await self.waitForOrca(
+                    failures > 0 ? 3200 : self.orcaPush ? 5000 : busy ? 1050 : 1900,
+                    refresh: lastRefresh)
+            }
+        }
+    }
+    private func stopInbox() {
+        inboxTask?.cancel()
+        inboxTask = nil
+        inbox?.retire()
+        inbox = nil
+    }
+    private func configureInbox() {
+        guard !enabled.isDisjoint(with: [.orca, .codex, .claude]) else {
+            stopInbox()
+            return
+        }
+        guard inboxTask == nil else { return }
+        let incoming = Inbox(home)
+        inbox = incoming
+        inboxTask = Task { [weak self] in
+            while !Task.isCancelled, let self {
+                let updates = await incoming.read()
+                if Task.isCancelled { break }
+                for event in updates {
+                    guard !Task.isCancelled else { break }
+                    guard let since = self.listeningSince[event.source], event.at >= since else { continue }
+                    if event.source == .orca, let orca = self.orcaFeed {
+                        if !self.orcaPush { self.orcaPush = true }
+                        self.pluginHeard = Date()
+                        self.lastHook[.orca] = Date()
+                        if let merged = await orca.push(event), self.orcaFeed === orca, !Task.isCancelled {
+                            self.accept([merged])
+                            if merged.conversation?.isEmpty != false && self.expanded
+                                && self.showConversationNames
+                            {
+                                self.lookupOrcaNames(orca)
                             }
-                            continue
                         }
-                        guard let feed = self.journals[event.source], let signal = await feed.permission(event),
-                            self.journals[event.source] === feed, !Task.isCancelled
-                        else { continue }
-                        self.lastHook[event.source] = Date()
-                        self.accept([signal])
+                        continue
                     }
-                    if Date().timeIntervalSince(self.lastCleanup) > 30 {
-                        self.resumeIfDue()
-                        self.trimHistory()
-                        self.ledger.trim()
-                        self.running = self.ledger.active
-                        self.lastCleanup = Date()
-                        self.acknowledged = self.acknowledged.filter { self.ledger.row($0.key)?.phase == .waiting }
-                        if let b = self.balloon, b.pinned, let k = b.target, self.ledger.row(k)?.phase != .waiting
-                        {
-                            self.hideCurrent()
-                        }
-                        if self.orcaPush && Date().timeIntervalSince(self.pluginHeard) > 120 {
-                            self.orcaPush = false
-                        }
-                        self.layout?()
-                    }
-                    await self.watch(activeSources.isEmpty ? 1800 : 300)
+                    guard let feed = self.journals[event.source], let signal = await feed.permission(event),
+                        self.journals[event.source] === feed, !Task.isCancelled
+                    else { continue }
+                    self.lastHook[event.source] = Date()
+                    self.accept([signal])
                 }
-                await incoming.stop()
-            })
+                await Self.watch(300)
+            }
+            await incoming.stop()
+        }
     }
     /// The installed plug-in sends a pane ID and state only. Do not block
     /// approval reminders or poll every second just to name a new pane.
@@ -904,22 +974,20 @@ extension PetModel {
             if !Task.isCancelled { self?.accept(updates) }
         }
     }
-    private func waitForOrca(_ ms: UInt64, refresh: Int, epoch: Int) async {
-        var remaining = ms
-        while remaining > 0 && !Task.isCancelled && refreshEpoch == refresh
-            && sourceEpoch[.orca, default: 0] == epoch
-        {
-            let next = min(remaining, 600)
-            await watch(next)
-            remaining -= next
-        }
+    private func waitForOrca(_ ms: UInt64, refresh: Int) async {
+        guard !Task.isCancelled, refreshEpoch == refresh else { return }
+        // Refresh and disable cancel this sleep directly, including during the long offline interval.
+        let pause = Task { await Self.watch(ms) }
+        orcaDelay = pause
+        await pause.value
+        if !Task.isCancelled { orcaDelay = nil }
     }
     private func infoOff(_ s: Source) {
         let off = FeedInfo(.disabled, "已关闭")
         if links[s] != off { links[s] = off }
     }
-    private func takeT3(_ events: [Signal], _ link: FeedInfo) {
-        if !Task.isCancelled && enabled.contains(.t3) {
+    private func takeT3(_ events: [Signal], _ link: FeedInfo, generation: Int) {
+        if !Task.isCancelled && t3Feed != nil && generation == t3Generation {
             info(.t3, link)
             accept(events)
         }

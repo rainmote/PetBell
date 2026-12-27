@@ -105,7 +105,30 @@
                 model.returnTo(first.row.source, target: first.row.id, noticeID: first.id)
             }
             report.append("row clicked unopened=\(model.glance().done.count) live=\(model.glance().live.count)")
+            func tracking(_ title: String) {
+                report.append(
+                    "\(title) tracking=\(desktop.trackingMouse) ignoresClicks=\(desktop.ignoresClicks) glance=\(desktop.glanceState.visible)"
+                )
+            }
+            desktop.checkPointer(away, time: start + 1.95)
+            desktop.checkPointer(center, time: start + 2)
+            desktop.checkPointer(center, time: start + 2.5)
+            tracking("interactive")
+            desktop.togglePassThrough()
+            desktop.refresh()
+            tracking("pass-through")
+            model.petVisible = false
+            model.petVisible = true
+            tracking("shown-pass-through")
+            desktop.togglePassThrough()
+            desktop.checkPointer(center, time: start + 3)
+            tracking("resumed")
+            model.petVisible = false
+            tracking("hidden")
+            desktop.reset()
+            tracking("reset")
             desktop.shutdown()
+            tracking("shutdown")
             model.petVisible = false
             for number in 1...15 {
                 let event = Signal(

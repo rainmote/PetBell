@@ -9,15 +9,18 @@ import zipfile
 
 MANIFEST = "Tools/source-files.txt"
 IMAGES = "Tools/reviewed-images.sha256"
+FISH = "Tools/reviewed-fish.sha256"
 REQUIRED = {MANIFEST, IMAGES, "Tools/check-source.py", "README.md", "RIGHTS.md",
             "Package.swift", ".gitignore", "build.sh"}
 ALLOWED = re.compile(
     r"\.gitattributes|\.gitignore|\.swift-format|Package\.swift|(?:README|RIGHTS)\.md|build\.sh"
     r"|Docs/[\w-]+\.(?:md|png)|(?:Sources|Tests)/\w+/\w+\.swift"
     r"|Sources/CSQLite/(?:shim\.h|module\.modulemap)"
+    r"|Resources/Fish/[一-鿿-]+\.mov"
+    r"|Resources/Gemini/[0-9]{1,2}\.webp"
     r"|Resources/(?:(?:Orange|Bell|薄荷啾/\w+)\.png|Info\.plist|Credits\.txt|PrivacyInfo\.xcprivacy)"
     r"|Tools/(?:[\w-]+\.(?:swift|sh)|T3Fixture/(?:provider\.cjs|check\.sh)|source-files\.txt"
-    r"|check-source\.py|reviewed-images\.sha256)"
+    r"|check-source\.py|reviewed-(?:images|fish)\.sha256)"
     r"|Integrations/Orca/(?:main\.mjs|main\.test\.ts|orca-plugin\.json)"
 )
 PRIVATE = {"Docs/验收记录.md", "Docs/发布与回退.md", "Tools/install-local-media.sh"}
@@ -51,25 +54,36 @@ def check_text(text, name):
             require(False, f"{label} in {name} at line {line} (value hidden)")
 
 
-def check_tree(files):
+def check_tree(files, *, historical=False):
     require(REQUIRED <= files.keys(), "missing required source files")
     paths = files[MANIFEST].decode().splitlines()
     require(len(paths) == len(set(paths)) and set(paths) == files.keys(),
             "files differ from Tools/source-files.txt, review staged paths and manifest")
-    images = []
+    images, fish = [], []
     for name in paths:
         require(ALLOWED.fullmatch(name) and name not in PRIVATE, "unapproved source path")
         data = files[name]
-        if name.endswith(".png"):
-            require(data.startswith(b"\x89PNG\r\n\x1a\n"), "invalid PNG")
+        if name.endswith(".mov"):
+            require(data[4:8] == b"ftyp" and len(data) <= 2500000, "invalid fish clip")
+            fish.append(hashlib.sha256(data).hexdigest() + "  " + Path(name).name)
+        elif name.endswith((".png", ".webp")):
+            if name.endswith(".png"):
+                require(data.startswith(b"\x89PNG\r\n\x1a\n"), "invalid PNG")
+            else:
+                require(data[:4] == b"RIFF" and data[8:12] == b"WEBP", "invalid WebP")
             images.append(hashlib.sha256(data).hexdigest() + "  " + name)
         else:
             check_text(data.decode(), name)
+    # Ancestors before the first bundled movies have neither clips nor a checksum list.
+    # Staged trees, source archives and all pushed tips always require the complete pack.
+    if not historical or fish or FISH in files:
+        require(FISH in files and len(fish) == 15 and fish == files[FISH].decode().splitlines(),
+                "unexpected or modified fish clips")
     require(images == files[IMAGES].decode().splitlines(),
             "image changed, review visible content and metadata before updating image hashes")
 
 
-def check_git_tree(tree):
+def check_git_tree(tree, *, historical=False):
     objects = {}
     for entry in git("ls-tree", "-rz", tree).split(b"\0")[:-1]:
         meta, path = entry.split(b"\t", 1)
@@ -86,7 +100,7 @@ def check_git_tree(tree):
         offset = end + 1 + int(size)
         contents[path] = batch[end + 1:offset]
         offset += 1
-    check_tree(contents)
+    check_tree(contents, historical=historical)
 
 
 def check_identity(line):
@@ -119,8 +133,8 @@ def check_push():
                 check_identity(line)
         check_text(message, "commit " + rev[:10].decode())
         tree = headers.splitlines()[0].split()[1]
-        if tree not in seen:
-            check_git_tree(tree)
+        if tree not in seen or rev in tips:
+            check_git_tree(tree, historical=rev not in tips)
             seen.add(tree)
 
 

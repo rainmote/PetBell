@@ -44,12 +44,17 @@ enum CharacterImages {
         guard sx.isFinite, sy.isFinite, sx > 0, sy > 0 else { return .identity }
         return CGAffineTransform(a: t.a / sx, b: -t.b / sx, c: -t.c / sy, d: t.d / sy, tx: 0, ty: 0)
     }
-    static func poster(_ url: URL, maxEdge: CGFloat = 640) async throws -> CGImage {
+    static func poster(_ url: URL, maxEdge: CGFloat = 640, at time: CMTime = .zero) async throws -> CGImage {
         guard localVideo(url) else { throw RoleError.video }
         let generator = AVAssetImageGenerator(asset: movie(url))
         generator.maximumSize = CGSize(width: maxEdge, height: maxEdge)
         generator.appliesPreferredTrackTransform = true
-        return try await generator.image(at: .zero).image
+        // Default tolerances can return frame zero instead of the peak of a short gesture.
+        if time != .zero {
+            generator.requestedTimeToleranceBefore = .zero
+            generator.requestedTimeToleranceAfter = .zero
+        }
+        return try await generator.image(at: time).image
     }
 
     private static func source(_ url: URL) throws -> (CGImageSource, Int, Int) {
@@ -177,7 +182,7 @@ actor CharacterFrames {
     func thumbnail(_ role: Companion) async -> CGImage? {
         guard !Task.isCancelled else { return nil }
         switch role.material(for: .resting) {
-        case .fallback: return Assets.bell
+        case .fallback: return Assets.fallbackImage
         case .sheet(let url): return try? sequence(url, sprite: true, pose: .resting, cat: false).frames.first
         case .image(let url): return try? CharacterImages.decode(url, firstOnly: true).frames.first
         case .movies(let files, _):
