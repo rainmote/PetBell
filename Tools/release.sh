@@ -87,9 +87,9 @@ cat > "$guide" <<'TXT'
 
 应用只在本机处理任务状态，不会替你授权。用「动态」中的清空按钮可删除本机提醒摘要。
 卸载前请先在伴铃里移除自己启用的权限钩子和登录项，然后退出应用。
-大肥鱼原片的来源、署名和非商业使用说明见 Resources/Credits.txt。
+小紫的贴纸采用 MIT 许可，大肥鱼形象适用 CC BY-NC-SA 4.0。来源、署名和许可见 Resources/Credits.txt。安装后可在「伴铃.app/Contents/Resources」内查阅 Credits.txt 和 RIGHTS.md。
 全新安装默认显示「小紫」。安装包不含个人精灵表和用户角色库。升级会读取原先的角色设置。
-本版本暂未授权第三方再分发。
+© 2026 伴铃 PetBell。伴铃对原创内容保留所有权利，未授予整体开源许可。第三方素材依各自许可使用。
 TXT
 if [[ "$mode" != --notarize ]]; then
   printf '\n此构建仅供本机验证，使用临时签名，尚未通过 Apple 公证。若 macOS 拒绝运行，请勿关闭安全检查。\n' >> "$guide"

@@ -54,8 +54,29 @@ def check_text(text, name):
             require(False, f"{label} in {name} at line {line} (value hidden)")
 
 
+def check_notices(files):
+    credits = files["Resources/Credits.txt"]
+    # Hash only each verbatim upstream notice, not the editable surrounding credits.
+    for author, digest in (
+        (b"jiangnanquan", "c3a14cb0d09b6b3bf97c05c1350b2cc678a6498bb80d1c2fea48b2d96b9530b7"),
+        (b"PC2005-cloud", "22757dc9c895b2729a2fc684d227cadfb54d5af3dd300029926839e8c4e269ce"),
+    ):
+        start = credits.find(b"MIT License\n\nCopyright (c) 2026 " + author + b"\n")
+        end = b"OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\nSOFTWARE.\n"
+        pos = credits.find(end, start)
+        require(start >= 0 and pos >= start and
+                hashlib.sha256(credits[start:pos + len(end)]).hexdigest() == digest,
+                "missing or modified MIT notice for " + author.decode())
+    require(b"creativecommons.org/licenses/by-nc-sa/4.0/" in credits and
+            b"@ZipZipPipe" in credits and "@上善无形".encode() in credits,
+            "missing character attribution or CC BY-NC-SA 4.0 link")
+
+
 def check_tree(files, *, historical=False):
     require(REQUIRED <= files.keys(), "missing required source files")
+    if not historical:
+        require("Resources/Credits.txt" in files, "missing third-party notices")
+        check_notices(files)
     paths = files[MANIFEST].decode().splitlines()
     require(len(paths) == len(set(paths)) and set(paths) == files.keys(),
             "files differ from Tools/source-files.txt, review staged paths and manifest")

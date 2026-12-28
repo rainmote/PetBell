@@ -17,6 +17,8 @@ plutil -lint "$info" "$res/PrivacyInfo.xcprivacy"
 profile="$(value PetBellBuildProfile)"
 [[ -z "$expected" || "$profile" == "$expected" ]]
 for resource in Bell.png Orange.png Gemini/6.webp PetBell.icns Credits.txt Orca/main.mjs; do [[ -s "$res/$resource" ]]; done
+cmp "$tools/../RIGHTS.md" "$res/RIGHTS.md"
+cmp "$tools/../Resources/Credits.txt" "$res/Credits.txt"
 case "$profile" in
   local|distribution) [[ ! -e "$res/spritesheet.webp" && ! -e "$res/pet.json" ]];;
   *) exit 2;;
