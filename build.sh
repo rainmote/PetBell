@@ -46,7 +46,7 @@ if [[ "$config" == release ]]; then
   done
 fi
 install -m 644 Resources/Info.plist "$app/Contents/Info.plist"
-install -m 644 Resources/{PrivacyInfo.xcprivacy,Credits.txt,Orange.png} "$res/"
+install -m 644 RIGHTS.md Resources/{PrivacyInfo.xcprivacy,Credits.txt,Orange.png} "$res/"
 Tools/render-roles.sh "$res/精品角色"
 mkdir -p "$res/Gemini"
 install -m 644 Resources/Gemini/6.webp "$res/Gemini/"

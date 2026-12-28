@@ -6,7 +6,7 @@
 
 **1.3.5 · macOS 14 及以上 · Apple Silicon / Intel**
 
-本地预览版，使用 SwiftUI、AppKit 和 AVFoundation。暂无已公证的安装包。[权利说明](RIGHTS.md) · [使用指南](Docs/使用指南.md) · [构建与发布](Docs/构建与发布.md)
+[下载 v1.3.5 的 macOS 通用安装包](https://github.com/rainmote/PetBell/releases/tag/v1.3.5)。安装包使用临时签名，未经 Apple 公证。[权利说明](RIGHTS.md) · [使用指南](Docs/使用指南.md) · [构建与发布](Docs/构建与发布.md)
 
 ### 1.3.5 更新
 
@@ -79,4 +79,10 @@
 
 「[小紫](Tools/Gemini.swift)」用 16 张 agy-meme 表情素材制作，点击时会眨眼捧心，拖动时会骑上火箭。「橘子团」和「薄荷啾」由本项目的 [CoreGraphics 脚本](Tools/DrawCompanions.swift) 绘制。「[斧头仔](Tools/Jelly.swift)」是戴礼帽和墨镜的葡萄软糖，待机会压帽、追金币，完成任务会跳斧头舞。「[月铃喵](Tools/Luna.swift)」是戴着月牙发夹的蓝紫短发猫耳信使，待机会追星星，点击时挥爪捧心，完成时举起对勾徽章。[动画脚本](Tools/AnimateCompanions.swift)在构建时绘制这五套精品动作，并原样复制「大肥鱼」的 15 段原片，运行 `./Tools/render-roles.sh` 可单独生成。[薄荷啾 APNG](Resources/薄荷啾) 保留为基础版示例。「大肥鱼」原片来自 [PC2005-cloud/dsh-pet](https://github.com/PC2005-cloud/dsh-pet/releases/tag/assets-mov)，形象原型出自 @上善无形，设计出自 @ZipZipPipe。上游注明形象许可为 CC BY-NC-SA 4.0。包内不包含个人精灵表、会话记录和工具凭据。[素材说明](Resources/Credits.txt)
 
-保留所有权利。本版本暂未授权第三方再分发源码、程序或项目原创素材。
+## 版权与素材许可
+
+© 2026 伴铃 PetBell。伴铃对原创内容保留所有权利，未授予整体开源许可。公开仓库可按 GitHub 服务条款查看和 Fork。详见[权利说明](RIGHTS.md)。
+
+- 「小紫」使用江南泉（jiangnanquan）的 [agy-meme 贴纸](https://github.com/jiangnanquan/agy-meme/tree/5b4ca60cbca7f63d926dc1a8d9f77a6da52f2397/packs/gemini-neko)，按 MIT 许可保留原作者版权和许可声明。
+- 「大肥鱼」的 15 段视频原样随附。形象适用 [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/deed.zh-hans)，须署名、限非商业使用，分享改编作品时须按相同或兼容许可共享。
+- 伴铃对自身内容的权利保留不限制这些第三方许可。[完整来源、署名和许可原文](Resources/Credits.txt)也随安装包和应用提供。
