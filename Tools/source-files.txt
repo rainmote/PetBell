@@ -103,9 +103,11 @@ Sources/PetBell/Windows.swift
 Sources/PetBellCore/Alma.swift
 Sources/PetBellCore/AlmaFeed.swift
 Sources/PetBellCore/AlmaHost.swift
+Sources/PetBellCore/Antigravity.swift
 Sources/PetBellCore/Bridge.swift
 Sources/PetBellCore/CodexNames.swift
 Sources/PetBellCore/Command.swift
+Sources/PetBellCore/Gemini.swift
 Sources/PetBellCore/History.swift
 Sources/PetBellCore/HostedRun.swift
 Sources/PetBellCore/JournalChanges.swift
@@ -132,9 +134,11 @@ Tests/PetBellAppTests/SourceIconTests.swift
 Tests/PetBellAppTests/SystemReminderTests.swift
 Tests/PetBellCoreTests/AccessTests.swift
 Tests/PetBellCoreTests/AlmaTests.swift
+Tests/PetBellCoreTests/AntigravityTests.swift
 Tests/PetBellCoreTests/ConversationTests.swift
 Tests/PetBellCoreTests/CoreTests.swift
 Tests/PetBellCoreTests/DuplicateTests.swift
+Tests/PetBellCoreTests/GeminiTests.swift
 Tests/PetBellCoreTests/HistoryTests.swift
 Tests/PetBellCoreTests/LiveTests.swift
 Tests/PetBellCoreTests/OpenDesignTests.swift

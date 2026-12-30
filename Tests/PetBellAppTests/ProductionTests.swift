@@ -120,6 +120,47 @@ final class ProductionTests: XCTestCase {
         XCTAssertTrue(m.waiting.isEmpty)
     }
 
+    @MainActor func testLateAlmaSnapshotRetractsOnlyMatchingCodexCompletion() async throws {
+        let m = make()
+        defer { m.stop() }
+        let key = Key(.codex, "managed")
+        m.accept([
+            Signal(.codex, key.session, .completed, run: "r", label: "Project"),
+            Signal(.codex, "direct", .completed, run: "other", label: "Project"),
+        ])
+        try await Task.sleep(for: .milliseconds(640))
+        XCTAssertEqual(m.recent.count, 2)
+        let duplicate = try XCTUnwrap(m.recent.first { $0.row.id == key })
+        m.notificationTargets[duplicate.id.uuidString] = key
+        m.takeAlma([Signal(.alma, "pane/p", .completed)], owned: [key], generation: 0)
+        XCTAssertNil(m.notificationTargets[duplicate.id.uuidString])
+        XCTAssertEqual(m.balloon?.target, Key(.codex, "direct"))
+        XCTAssertFalse(m.unread.contains(duplicate.id))
+        XCTAssertEqual(m.glance().done.map(\.row.id.session), ["direct"])
+        try await Task.sleep(for: .milliseconds(640))
+        XCTAssertEqual(m.recent.map(\.row.source), [.alma, .codex])
+        XCTAssertEqual(m.unread.count, 2)
+    }
+
+    @MainActor func testAlmaPaneReleaseDoesNotReplayCodexOrMuteNextIndependentTurn() async throws {
+        let m = make()
+        defer { m.stop() }
+        let key = Key(.codex, "shared")
+        m.takeAlma([Signal(.alma, "pane/p", .working)], owned: [key], generation: 0)
+        m.accept([Signal(.codex, key.session, .working, run: "managed")])
+        m.takeAlma([Signal(.alma, "pane/p", .completed)], owned: [], generation: 0)
+        m.accept([Signal(.codex, key.session, .completed, run: "managed")])
+        try await Task.sleep(for: .milliseconds(640))
+        XCTAssertEqual(m.recent.map(\.row.source), [.alma])
+        m.accept([
+            Signal(.codex, key.session, .working, run: "next"),
+            Signal(.codex, key.session, .completed, run: "next"),
+        ])
+        try await Task.sleep(for: .milliseconds(640))
+        XCTAssertEqual(m.recent.map(\.row.source), [.codex, .alma])
+        XCTAssertEqual(m.recent.first?.row.signal.run, "next")
+    }
+
     @MainActor func testDiagnosticDataIsAllowListed() {
         let m = make()
         defer { m.stop() }

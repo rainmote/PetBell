@@ -10,6 +10,18 @@ enum HostedRun {
             !signal.key.session.isEmpty, signal.key.session.utf8.count <= 2048
         else { return false }
         let id = signal.key.session
+        // Orca's pane and session IDs are not Codex thread IDs. The native
+        // submission pair survives a short-lived writer and a pane switch.
+        if enabled.contains(.orca), signal.source == .codex, !signal.run.isEmpty,
+            exists(
+                home.orcaDB,
+                sql: """
+                    SELECT 1 FROM journal_submission_attempts
+                    WHERE codex_thread_id=?1 AND codex_turn_id=?2 LIMIT 1
+                    """, values: [id, signal.run])
+        {
+            return true
+        }
         // T3 can import an unrelated Codex Desktop conversation without running
         // a task. A native thread reference alone is not ownership.
         if enabled.contains(.t3), signal.source == .codex, !signal.run.isEmpty,

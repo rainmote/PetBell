@@ -17,6 +17,7 @@ export function record(e) {
 export function register(orca, folder) {
   const recent = new Map()
   orca.events.on('agent.status.changed', async e => {
+    if (e.isSubagent || (e.state === 'done' && e.mainAgent?.state && e.mainAgent.state !== 'done')) return
     const event = record(e)
     const last = recent.get(event.key)
     if (last && (last.at > event.at ||

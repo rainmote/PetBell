@@ -56,6 +56,8 @@ extension Source {
         case .alma: return "bubble.left.and.bubble.right"
         case .openDesign: return "pencil.and.outline"
         case .claude: return "sun.max.fill"
+        case .gemini: return "sparkle"
+        case .antigravity: return "arrow.up.circle.fill"
         }
     }
     var tint: Color {
@@ -66,6 +68,8 @@ extension Source {
         case .alma: return .dynamic(0x6144bc, 0xc4afff)
         case .openDesign: return .dynamic(0x6852bb, 0xc4acff)
         case .claude: return .dynamic(0xbf5c2a, 0xffa373)
+        case .gemini: return .dynamic(0x315bd5, 0x96b9ff)
+        case .antigravity: return .dynamic(0x14764b, 0x75dba6)
         }
     }
 }

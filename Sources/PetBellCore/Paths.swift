@@ -25,6 +25,9 @@ public struct Home: Sendable {
     }
     public var inbox: URL { support.appendingPathComponent("Inbox") }
     public var alma: URL { root.appendingPathComponent("Library/Application Support/alma") }
+    var orcaDB: URL { root.appendingPathComponent("Library/Application Support/orca/agent-session-domain.db") }
+    var geminiLogs: URL { root.appendingPathComponent("Library/Caches/com.google.GeminiMacOS/Logs") }
+    var antigravityDB: URL { root.appendingPathComponent(".gemini/antigravity/conversation_summaries.db") }
     public var t3DB: URL { t3.appendingPathComponent("userdata/statev2.sqlite") }
     public var runtime: URL { t3.appendingPathComponent("userdata/server-runtime.json") }
     public func cli(_ source: Source) -> URL? {

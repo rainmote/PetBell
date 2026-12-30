@@ -25,7 +25,7 @@ public enum LocalLink {
                 id.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_") })
             else { return nil }
             return URL(string: "alma://thread/" + id)
-        case .orca, .claude, .openDesign: return nil
+        case .orca, .claude, .openDesign, .gemini, .antigravity: return nil
         }
     }
 }

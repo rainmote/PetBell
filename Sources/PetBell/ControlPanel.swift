@@ -53,6 +53,14 @@ private struct BalloonDurationRow: View {
     }
 }
 
+struct DesktopCompletionNote: View {
+    var body: some View {
+        Text("Gemini 和 Antigravity 仅提醒桌面端主任务完成。")
+            .font(.system(size: 11.5)).lineSpacing(2).foregroundStyle(Color.mutedInk)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
 struct ControlPanel: View {
     static let size = NSSize(width: 358, height: 604)
     @ObservedObject var model: PetModel
@@ -64,10 +72,7 @@ struct ControlPanel: View {
         return model.connectedCount > 0 ? "正在监听 \(model.connectedCount) 个来源" : "等待连接"
     }
     var body: some View {
-        if model.setupPending && model.panelHeight < Self.size.height {
-            ScrollView { SetupView(model: model) }.frame(width: Self.size.width, height: model.panelHeight)
-                .background(Color.paper).clipShape(RoundedRectangle(cornerRadius: 22))
-        } else if model.setupPending {
+        if model.setupPending {
             SetupView(model: model)
         } else {
             panel
@@ -263,9 +268,10 @@ struct ControlPanel: View {
                     )
                     .toggleStyle(PetSwitch(compact: true))
                 }.padding(.horizontal, 13).frame(height: 48)
-                if source != .claude { insetRule }
+                if source != Source.allCases.last { insetRule }
             }
         }.modifier(Tile())
+        DesktopCompletionNote()
         VStack(alignment: .leading, spacing: 8) {
             SectionHead(title: "权限弹窗增强")
             VStack(spacing: 0) {

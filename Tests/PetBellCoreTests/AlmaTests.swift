@@ -113,6 +113,28 @@ final class AlmaTests: XCTestCase {
         ]
     }
 
+    func testHostedGoogleToolsKeepOnlyTheMainAlmaCompletion() throws {
+        for provider in ["gemini", "agy"] {
+            var tracker = AlmaPanes()
+            var ledger = Ledger()
+            let events =
+                tracker.consume(snapshot("working", agent: provider), now: now)
+                + tracker.consume(snapshot("done", agent: provider), now: now)
+                + tracker.consume(snapshot("done", agent: provider), now: now)
+            XCTAssertEqual(events.compactMap { ledger.push($0)?.row.source }, [.alma])
+        }
+        var tracker = AlmaThreads(home)
+        _ = tracker.consume(frame("thread_generating", ["id": "t", "isGenerating": true]), now: now)
+        for marker: Object in [["isSubagent": true], ["subagentId": "child"]] {
+            var data = marker
+            data["threadId"] = "t"
+            XCTAssertTrue(tracker.consume(frame("generation_completed", data), now: now).isEmpty)
+        }
+        let main = tracker.consume(frame("generation_completed", ["threadId": "t"]), now: now)
+        XCTAssertEqual(main.first?.key, Key(.alma, "thread/t"))
+        XCTAssertEqual(main.first?.phase, .completed)
+    }
+
     func testHerdrSessionOwnershipAndDeltas() throws {
         var tracker = AlmaPanes()
         let cold = try XCTUnwrap(tracker.consume(snapshot("done"), now: now).first)
@@ -158,7 +180,10 @@ final class AlmaTests: XCTestCase {
         XCTAssertFalse(Transcript.managed("codex_cli_rs"))
         XCTAssertTrue(Transcript.managed("Alma Desktop"))
         XCTAssertTrue(Transcript.managed("herdr-core"))
-        XCTAssertFalse(AlmaHost.manages(getpid()))
+        // XCTest can itself be launched from Alma, Orca or an independent terminal.
+        // The test runner must inherit the host of its launcher.
+        XCTAssertEqual(CLIHost.owner(of: getpid()), CLIHost.owner(of: getppid()))
+        XCTAssertNil(CLIHost.identify("/usr/bin/xctest"))
         try FileManager.default.createDirectory(at: home.alma, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: home.root) }
         let file = home.alma.appendingPathComponent("native-server-23001.pid")

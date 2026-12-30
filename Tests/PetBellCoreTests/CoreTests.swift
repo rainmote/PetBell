@@ -79,6 +79,31 @@ final class LifecycleTests: XCTestCase {
         XCTAssertEqual(try sample(nil).first?.phase, .idle)
     }
 
+    func testHostedProvidersOnlyFinishWithTheirMainOrcaAgent() throws {
+        for provider in ["gemini", "agy"] {
+            var tracker = OrcaTracker()
+            var ledger = Ledger()
+            func sample(_ state: String, main: String, child: Bool = false) throws -> [Notice] {
+                let row: Object = [
+                    "paneKey": "pane", "agent": provider, "state": state,
+                    "mainAgent": ["state": main, "outcome": "success"],
+                ]
+                var rows = [row]
+                if child {
+                    rows.append(["paneKey": "child", "isSubagent": true, "agent": provider, "state": "done"])
+                }
+                let payload: Object = ["ok": true, "result": ["agents": rows]]
+                let events = try XCTUnwrap(tracker.list(try JSONSerialization.data(withJSONObject: payload)))
+                return events.compactMap { ledger.push($0) }
+            }
+            XCTAssertTrue(try sample("working", main: "working").isEmpty)
+            XCTAssertTrue(try sample("done", main: "working", child: true).isEmpty)
+            XCTAssertEqual(ledger.active.map(\.id), [Key(.orca, "pane")])
+            XCTAssertEqual(try sample("done", main: "done").map(\.row.source), [.orca])
+            XCTAssertTrue(try sample("done", main: "done").isEmpty)
+        }
+    }
+
     func testOrcaKnownOutcomes() {
         let supported: [String: Phase] = [
             "success": .completed, "failure": .failed, "interruption": .cancelled,
@@ -92,6 +117,27 @@ final class LifecycleTests: XCTestCase {
 }
 
 final class T3Tests: XCTestCase {
+    func testGoogleProviderCompletionBelongsToT3AndOnlyTheParentAlerts() throws {
+        for provider in ["gemini", "agy"] {
+            var ledger = Ledger()
+            var row: Object = [
+                "id": "parent", "status": "completed", "latestRunId": "r", "provider": provider,
+                "runningSubagentCount": 1,
+            ]
+            let pending = try XCTUnwrap(T3Tracker.decode(row, baseline: false))
+            XCTAssertEqual(pending.phase, .working)
+            XCTAssertNil(ledger.push(pending))
+            row["runningSubagentCount"] = 0
+            var child = row
+            child["id"] = "worker"
+            child["lineage"] = ["relationshipToParent": "subagent"]
+            XCTAssertNil(ledger.push(try XCTUnwrap(T3Tracker.decode(child, baseline: false))))
+            let done = try XCTUnwrap(T3Tracker.decode(row, baseline: false))
+            XCTAssertEqual(ledger.push(done)?.row.id, Key(.t3, "parent"))
+            XCTAssertNil(ledger.push(done))
+        }
+    }
+
     func testMessageReplyQuestionStaysVisibleOnceUntilAnswered() throws {
         let now = Date()
         var tracker = T3Tracker()

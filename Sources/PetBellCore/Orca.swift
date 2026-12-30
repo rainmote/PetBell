@@ -65,12 +65,15 @@ public struct OrcaTracker {
         var present = Set<String>(), events = [Signal]()
         for a in agents {
             guard let key = (a["paneKey"] as? String) ?? (a["orcaSessionId"] as? String) else { continue }
-            guard !key.isEmpty, key.utf8.count <= 2048 else { continue }
+            guard !key.isEmpty, key.utf8.count <= 2048, a["isSubagent"] as? Bool != true else { continue }
             present.insert(key)
+            let main = a["mainAgent"] as? Object
+            let mainState = main?["state"] as? String ?? a["mainAgentState"] as? String
+            // A worker can finish while the main agent still owns this pane.
             guard let state = a["state"] as? String,
+                state != "done" || mainState == nil || mainState == "done",
                 let phase = Self.state(
-                    state,
-                    outcome: (a["mainAgent"] as? Object)?["outcome"] as? String ?? a["mainAgentOutcome"] as? String
+                    state, outcome: main?["outcome"] as? String ?? a["mainAgentOutcome"] as? String
                 )
             else { continue }
             let readTime = eventDate(a["updatedAt"], fallback: now)

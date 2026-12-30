@@ -18,7 +18,7 @@ struct HealthView: View {
                 VStack(spacing: 0) {
                     ForEach(Source.allCases) { source in
                         statusRow(source)
-                        if source != .claude { Divider().padding(.leading, 51) }
+                        if source != Source.allCases.last { Divider().padding(.leading, 51) }
                     }
                 }.modifier(Tile())
             }
@@ -73,7 +73,9 @@ struct HealthView: View {
                     } else {
                         Text(link.note).lineLimit(1)
                     }
-                    if link.state == .active, model.lastHook[source] != nil {
+                    if link.state == .active, source.desktopCompletionOnly {
+                        Text("· 仅顶层任务完成")
+                    } else if link.state == .active, model.lastHook[source] != nil {
                         Text(source == .orca ? "· 已收到推送" : "· 已收到钩子")
                     }
                 }.font(.system(size: 11.5)).foregroundStyle(Color.mutedInk)
@@ -85,8 +87,8 @@ struct HealthView: View {
 struct SetupView: View {
     @ObservedObject var model: PetModel
     @State private var systemAlerts = false
-    var body: some View {
-        VStack(alignment: .leading, spacing: 11) {
+    private var options: some View {
+        VStack(alignment: .leading, spacing: 10) {
             HStack {
                 BellMark(side: 42)
                 Spacer()
@@ -98,24 +100,25 @@ struct SetupView: View {
                     .font(.system(size: 13)).lineSpacing(3).foregroundStyle(Color.mutedInk)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            VStack(alignment: .leading, spacing: 9) {
+            VStack(alignment: .leading, spacing: 8) {
                 SectionHead(title: "选择自动接入的工具")
-                VStack(spacing: 0) {
+                LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible())], spacing: 6) {
                     ForEach(Source.allCases) { source in
-                        HStack(spacing: 10) {
-                            PlatformGlyph(source: source, side: 28)
-                            Text(source.name).font(.system(size: 13, weight: .medium))
-                            Spacer()
+                        HStack(spacing: 4) {
+                            PlatformGlyph(source: source, side: 22)
+                            Text(source.name).font(.system(size: 12, weight: .medium))
+                                .lineLimit(1).minimumScaleFactor(0.85)
+                                .frame(maxWidth: .infinity, alignment: .leading)
                             Toggle(
                                 source.name,
                                 isOn: Binding(
                                     get: { model.enabled.contains(source) },
                                     set: { model.toggle(source, $0) })
                             ).toggleStyle(PetSwitch(compact: true))
-                        }.frame(height: 35).padding(.horizontal, 12)
-                        if source != .claude { Divider().padding(.leading, 50) }
+                        }.frame(height: 36).padding(.horizontal, 8).modifier(Tile(radius: 10))
                     }
-                }.modifier(Tile())
+                }
+                DesktopCompletionNote()
             }
             VStack(alignment: .leading, spacing: 6) {
                 Label("只在这台 Mac 上处理", systemImage: "lock.shield").font(.system(size: 12.5, weight: .semibold))
@@ -135,16 +138,22 @@ struct SetupView: View {
             .onChange(of: model.enabled.isEmpty) { _, empty in
                 if empty { systemAlerts = false }
             }
-            Spacer(minLength: 0)
+        }
+    }
+    var body: some View {
+        VStack(spacing: 11) {
+            ScrollView {
+                options.padding(.horizontal, 22).padding(.vertical, 1)
+            }.scrollBounceBehavior(.basedOnSize)
             Button {
                 model.completeSetup(requestNotifications: systemAlerts)
             } label: {
                 Text(model.enabled.isEmpty ? "仅使用桌宠" : "开始监听").font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(Color.white).frame(maxWidth: .infinity).frame(height: 40)
                     .background(Color(red: 0.18, green: 0.35, blue: 0.84), in: RoundedRectangle(cornerRadius: 12))
-            }.buttonStyle(.plain).keyboardShortcut(.defaultAction)
-        }.padding(22)
-            .frame(width: ControlPanel.size.width, height: ControlPanel.size.height)
+            }.buttonStyle(.plain).keyboardShortcut(.defaultAction).padding(.horizontal, 22)
+        }.padding(.vertical, 22)
+            .frame(width: ControlPanel.size.width, height: model.panelHeight)
             .background(
                 LinearGradient(colors: [.cloud, .paper, .paper], startPoint: .topLeading, endPoint: .bottom)
             )

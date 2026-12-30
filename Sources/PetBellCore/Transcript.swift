@@ -11,7 +11,6 @@ public struct Transcript {
     private var generatedTitle: String?
     public var conversation: String? { customTitle ?? generatedTitle }
     public private(set) var ignored = false
-    fileprivate private(set) var mayBeHostedCLI = false
     public private(set) var current: Signal?
     private var run = ""
     private var questions = Set<String>()
@@ -35,8 +34,6 @@ public struct Transcript {
             switch kind {
             case "session_meta":
                 if let id = p["id"] as? String { key = id }
-                let origin = (p["originator"] as? String)?.lowercased() ?? ""
-                mayBeHostedCLI = origin.hasSuffix("codex-acp") || origin == "codex_cli_rs" || origin == "codex_tui"
                 if Self.managed(p["originator"] as? String) || (p["source"] as? Object)?["subagent"] != nil
                     || (p["source"] as? String) == "subagent"
                 {
@@ -266,7 +263,8 @@ private struct JournalStamp: Equatable {
 }
 
 final class Tail {
-    var checkedOwnerRun: String?
+    private var checkedOwnerRun: String?
+    private var hostedRun: String?
     private(set) var unreadable = false
     private var anchor = Data()
     fileprivate private(set) var stamp: JournalStamp?
@@ -277,6 +275,31 @@ final class Tail {
     private var invalidHeader = false
     init(source: Source, file: URL) {
         parser = Transcript(source, fileID: file.deletingPathExtension().lastPathComponent)
+    }
+    func manages(_ run: String) -> Bool {
+        parser.ignored || (hostedRun != nil && hostedRun == (run.isEmpty ? parser.current?.run : run))
+    }
+
+    // A writer can exit before its last event reaches us. Remember positive
+    // evidence for that turn only. Recheck a miss at an approval or ending.
+    func checkOwner(_ events: inout [Signal], hosted: () -> Bool) {
+        guard parser.source == .codex, let last = events.last,
+            last.phase.active || (last.phase.terminal && !last.baseline)
+        else { return }
+        let previous = hostedRun
+        if checkedOwnerRun != last.run || (hostedRun == nil && last.phase.attention) {
+            checkedOwnerRun = last.run
+            hostedRun = hosted() ? last.run : nil
+        }
+        // A batch may close the previous turn and start a new one.
+        for i in events.indices where events[i].run == previous || events[i].run == hostedRun {
+            events[i].phase = .idle
+            events[i].baseline = true
+        }
+        if last.run.isEmpty && last.phase.terminal {
+            checkedOwnerRun = nil
+            hostedRun = nil
+        }
     }
     func read(_ file: URL, start: Date, now: Date, baseline: Bool) -> [Signal] {
         guard let observed = JournalStamp(at: file) else {
@@ -311,6 +334,7 @@ final class Tail {
         var removed = [Signal]()
         if reset {
             checkedOwnerRun = nil
+            hostedRun = nil
             if let current = parser.current, current.phase.active {
                 removed.append(Signal(parser.source, current.key.session, .idle, at: current.at, baseline: true))
             }
@@ -434,22 +458,25 @@ public actor JournalFeed {
         pendingHooks = [:]
         reportedNames = [:]
     }
-    public func isManaged(_ id: String) -> Bool {
-        hostedSessions.contains(id) || tails.values.contains { $0.parser.key == id && $0.parser.ignored }
+    public func isManaged(_ id: String, run: String = "") -> Bool {
+        hostedSessions.contains(id) || tails.values.contains { $0.parser.key == id && $0.manages(run) }
+    }
+    public func hosted(_ signal: Signal, hosts: Set<Source>) -> Bool {
+        HostedRun.matches(signal, home: home, enabled: hosts)
     }
     /// Older relays may lack the host markers. Read new journals before accepting a
     /// permission, returning any intervening lifecycle events to the normal consumer.
     public func preparePermission(_ request: Signal, hosts: Set<Source>) -> ([Signal], Signal?) {
         let unknown = !tails.values.contains { $0.parser.key == request.key.session }
         let updates = tick(discoverNew: unknown, hosts: hosts).0
-        guard !HostedRun.matches(request, home: home, enabled: hosts) else { return (updates, nil) }
+        guard !hosted(request, hosts: hosts) else { return (updates, nil) }
         return (updates, permission(request))
     }
     /// The installed permission relay intentionally writes no conversation names.
     /// Join inside the app, even if the hook beats the first journal event.
     public func permission(_ request: Signal) -> Signal? {
         let id = request.key.session
-        guard request.source == source, !isManaged(id) else { return nil }
+        guard request.source == source, !isManaged(id, run: request.run) else { return nil }
         pendingHooks[id] = request.at
         var event = request
         if source == .codex { codexNames.refreshIndex(home) }
@@ -630,17 +657,8 @@ public actor JournalFeed {
         for file in paths {
             let tail = tails[file] ?? Tail(source: source, file: file)
             tails[file] = tail
-            let updates = tail.read(file, start: start, now: now, baseline: initial)
-            // A CLI can report before the first herdr snapshot. Check once per
-            // live turn, never once per token or for the cold history.
-            if tail.parser.mayBeHostedCLI, !hostedSessions.contains(tail.parser.key),
-                let last = updates.last, last.phase.active || !last.baseline, tail.checkedOwnerRun != last.run
-            {
-                tail.checkedOwnerRun = last.run
-                if AlmaHost.find(home) != nil, AlmaHost.managesRollout(file) {
-                    hostedSessions.insert(tail.parser.key)
-                }
-            }
+            var updates = tail.read(file, start: start, now: now, baseline: initial)
+            tail.checkOwner(&updates) { CLIHost.managesRollout(file, home: home) }
             events += updates
         }
         // FSEvents may report a rename as a removal and a fresh journal in one scan.
@@ -676,8 +694,8 @@ public actor JournalFeed {
         }
         // A later event may supply evidence unavailable at start. Clear the
         // independent CLI row and any queued reminder for that turn.
-        if hosts.contains(.t3) || hosts.contains(.openDesign) {
-            for i in events.indices where HostedRun.matches(events[i], home: home, enabled: hosts) {
+        if hosts.contains(.t3) || hosts.contains(.openDesign) || hosts.contains(.orca) {
+            for i in events.indices where hosted(events[i], hosts: hosts) {
                 events[i].phase = .idle
                 events[i].baseline = true
             }
@@ -729,7 +747,8 @@ public actor JournalFeed {
             present.insert(id)
             var hosted = isManaged(id) || Transcript.managed(d["entrypoint"] as? String)
             if !hosted, let process, registry[id] == nil, AlmaHost.find(home) != nil {
-                hosted = AlmaHost.manages(process, includeHerdr: true)
+                let owner = CLIHost.owner(of: process)
+                hosted = owner == .alma || owner == .herdr
             }
             if hosted {
                 hostedSessions.insert(id)

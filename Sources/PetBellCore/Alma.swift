@@ -73,7 +73,9 @@ struct AlmaThreads {
     }
 
     mutating func consume(_ message: Object, now: Date) -> [Signal] {
-        guard let data = message["data"] as? Object, let kind = message["type"] as? String else { return [] }
+        guard let data = message["data"] as? Object, let kind = message["type"] as? String,
+            data["isSubagent"] as? Bool != true, (data["subagentId"] as? String ?? "").isEmpty
+        else { return [] }
         let id = data["id"] as? String ?? data["threadId"] as? String ?? ""
         switch kind {
         case "generating_snapshot":

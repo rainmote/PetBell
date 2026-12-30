@@ -148,6 +148,107 @@ final class DuplicateTests: XCTestCase {
         XCTAssertEqual(sqlite3_exec(db, sql, nil, nil, nil), SQLITE_OK)
     }
 
+    private func writeMixedCodexTurns(_ home: Home) throws {
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "en_US_POSIX")
+        fmt.dateFormat = "yyyy/MM/dd"
+        let folder = home.codex.appendingPathComponent("sessions/" + fmt.string(from: Date()))
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let log = """
+            {"type":"session_meta","payload":{"id":"shared","originator":"Codex Desktop"}}
+            {"type":"event_msg","payload":{"type":"task_started","turn_id":"managed"}}
+            {"type":"event_msg","payload":{"type":"task_complete","turn_id":"managed"}}
+            {"type":"event_msg","payload":{"type":"task_started","turn_id":"independent"}}
+            {"type":"event_msg","payload":{"type":"task_complete","turn_id":"independent"}}
+
+            """
+        try Data(log.utf8).write(to: folder.appendingPathComponent("rollout-test.jsonl"))
+    }
+
+    func testOrcaClaimsOnlySubmittedCodexTurnAndItsPermission() async throws {
+        let home = try fixture()
+        let feed = JournalFeed(home, source: .codex)
+        let signal = Signal(.codex, "shared", .waiting, run: "managed")
+        let early = await feed.preparePermission(signal, hosts: [.orca])
+        XCTAssertNotNil(early.1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: home.orcaDB.path))
+        try database(
+            home.orcaDB,
+            """
+            CREATE TABLE journal_submission_attempts(codex_thread_id, codex_turn_id);
+            INSERT INTO journal_submission_attempts VALUES ('shared','managed');
+            """)
+        let confirmed = await feed.preparePermission(signal, hosts: [.orca])
+        XCTAssertNil(confirmed.1)
+        XCTAssertFalse(HostedRun.matches(signal, home: home, enabled: []))
+        for direct in [
+            Signal(.codex, "shared", .completed, run: "direct"),
+            Signal(.codex, "other", .completed, run: "managed"),
+            Signal(.claude, "shared", .completed, run: "managed"),
+            Signal(.codex, "shared", .completed),
+        ] {
+            XCTAssertFalse(HostedRun.matches(direct, home: home, enabled: [.orca]))
+        }
+        try writeMixedCodexTurns(home)
+        let (events, _) = await feed.tick(discoverNew: true, hosts: [.orca])
+        var ledger = Ledger()
+        ledger.push(signal)
+        XCTAssertEqual(events.compactMap { ledger.push($0)?.row.signal.run }, ["independent"])
+        XCTAssertTrue(ledger.active.isEmpty)
+    }
+
+    func testCodexWriterOwnershipIsPerTurnEvenWithGenericOrigin() throws {
+        for origin in ["Codex Desktop", "codex-tui", "codex_tui", "@agentclientprotocol/codex-acp"] {
+            let tail = Tail(source: .codex, file: URL(fileURLWithPath: "/rollout.jsonl"))
+            tail.parser.parse(["type": "session_meta", "payload": ["id": "s", "originator": origin]])
+            func event(_ type: String, _ run: String) throws -> Signal {
+                try XCTUnwrap(
+                    tail.parser.parse(["type": "event_msg", "payload": ["type": type, "turn_id": run]]))
+            }
+            var start = [try event("task_started", "managed")]
+            tail.checkOwner(&start) { true }
+            XCTAssertTrue(tail.manages("managed"))
+            XCTAssertFalse(tail.manages("other"))
+            XCTAssertEqual(start.map(\.phase), [.idle])
+            var end = [try event("task_complete", "managed")]
+            tail.checkOwner(&end) {
+                XCTFail("writer already exited")
+                return false
+            }
+            XCTAssertEqual(end.map(\.phase), [.idle])
+            var direct = [try event("task_started", "direct"), try event("task_complete", "direct")]
+            tail.checkOwner(&direct) { false }
+            XCTAssertEqual(direct.map(\.phase), [.working, .completed])
+            XCTAssertFalse(tail.manages("direct"))
+        }
+    }
+
+    func testLateWriterIdentificationAndOrcaLaunchers() {
+        XCTAssertEqual(
+            CLIHost.identify("/Applications/Orca.app/Contents/Resources/runtime/bun-aot/orca-runtime"), .orca)
+        XCTAssertEqual(CLIHost.identify("/cache/Orca Agents.app/Contents/MacOS/Orca Agents"), .orca)
+        XCTAssertEqual(
+            CLIHost.identify("/cache/Orca Agents.app/Contents/Resources/daemon/bin/orca-terminal-host"), .orca)
+        XCTAssertEqual(
+            CLIHost.identify("/Applications/Alma.app/Contents/Resources/alma-server/runtime/alma-server"), .alma)
+        XCTAssertNil(CLIHost.identify("/tmp/orca-terminal-host"))
+        XCTAssertNil(CLIHost.identify("/Applications/ChatGPT.app/Contents/MacOS/ChatGPT"))
+        let tail = Tail(source: .codex, file: URL(fileURLWithPath: "/rollout.jsonl"))
+        var first = [Signal(.codex, "s", .working, run: "one")]
+        tail.checkOwner(&first) { false }
+        tail.checkOwner(&first) {
+            XCTFail("repeated working event")
+            return false
+        }
+        var finish = [Signal(.codex, "s", .completed, run: "one")]
+        tail.checkOwner(&finish) { true }
+        XCTAssertEqual(finish.map(\.phase), [.idle])
+        XCTAssertTrue(finish.allSatisfy(\.baseline))
+        var next = [Signal(.codex, "s", .completed, run: "one"), Signal(.codex, "s", .working, run: "two")]
+        tail.checkOwner(&next) { false }
+        XCTAssertEqual(next.map(\.phase), [.idle, .working])
+    }
+
     func testT3ImportIsNotOwnershipOfEveryCodexTurn() async throws {
         let home = try fixture()
         try database(
@@ -171,20 +272,7 @@ final class DuplicateTests: XCTestCase {
         XCTAssertFalse(HostedRun.matches(request, home: home, enabled: []))
         XCTAssertFalse(
             HostedRun.matches(Signal(.codex, "other", .completed, run: "managed"), home: home, enabled: [.t3]))
-        let fmt = DateFormatter()
-        fmt.locale = Locale(identifier: "en_US_POSIX")
-        fmt.dateFormat = "yyyy/MM/dd"
-        let folder = home.codex.appendingPathComponent("sessions/" + fmt.string(from: Date()))
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        let log = """
-            {"type":"session_meta","payload":{"id":"shared","originator":"Codex Desktop"}}
-            {"type":"event_msg","payload":{"type":"task_started","turn_id":"managed"}}
-            {"type":"event_msg","payload":{"type":"task_complete","turn_id":"managed"}}
-            {"type":"event_msg","payload":{"type":"task_started","turn_id":"independent"}}
-            {"type":"event_msg","payload":{"type":"task_complete","turn_id":"independent"}}
-
-            """
-        try Data(log.utf8).write(to: folder.appendingPathComponent("rollout-test.jsonl"))
+        try writeMixedCodexTurns(home)
         let (events, _) = await feed.tick(discoverNew: true, hosts: [.t3])
         var ledger = Ledger()
         XCTAssertEqual(events.compactMap { ledger.push($0)?.row.signal.run }, ["independent"])

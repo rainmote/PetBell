@@ -34,6 +34,88 @@ final class ReminderReconciliationTests: XCTestCase {
         while model.recent.count < count && Date() < end { try await Task.sleep(for: .milliseconds(20)) }
         XCTAssertEqual(model.recent.count, count)
     }
+    @MainActor func testContinuingInSourceRetiresCompletionAndKeepsHistory() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = HistoryStore(Home(root: root, env: [:]))
+        let m = makeModel(history: store)
+        defer { m.stop() }
+        m.accept([Signal(.codex, "thread", .completed, run: "first")])
+        try await waitForRecords(1, in: m)
+        let first = try XCTUnwrap(m.balloon?.noticeID)
+        m.notificationTargets[first.uuidString] = Key(.codex, "thread")
+
+        // Replaying a closed turn is not a continuation.
+        m.accept([Signal(.codex, "thread", .working, run: "first")])
+        XCTAssertEqual(m.glance().done.map(\.id), [first])
+        XCTAssertEqual(m.unread, [first])
+
+        m.accept([Signal(.codex, "thread", .working, run: "next")])
+        XCTAssertEqual(m.glance().live.map(\.signal.run), ["next"])
+        XCTAssertTrue(m.glance().done.isEmpty)
+        XCTAssertTrue(m.unread.isEmpty)
+        XCTAssertNil(m.balloon)
+        XCTAssertNil(m.notificationTargets[first.uuidString])
+        m.historyIO.sync {}
+        let saved = try store.load()
+        XCTAssertEqual(saved.notices.map(\.id), [first])
+        XCTAssertEqual(saved.notices.first?.opened, true)
+        XCTAssertTrue(saved.unread.isEmpty)
+
+        m.accept([Signal(.codex, "thread", .completed, run: "next")])
+        try await waitForRecords(2, in: m)
+        let next = try XCTUnwrap(m.balloon?.noticeID)
+        XCTAssertNotEqual(next, first)
+        XCTAssertEqual(m.glance().done.map(\.id), [next])
+        XCTAssertEqual(m.unread, [next])
+    }
+    @MainActor func testContinuationIntoWaitKeepsOtherCompletionInBurst() async throws {
+        let m = makeModel()
+        defer { m.stop() }
+        m.accept([Signal(.t3, "same", .completed, run: "one"), Signal(.claude, "same", .completed)])
+        try await waitForRecords(2, in: m)
+        let shown = try XCTUnwrap(m.balloon)
+        let other = try XCTUnwrap(m.recent.first { $0.row.source == .claude })
+        m.accept([Signal(.t3, "same", .waiting, run: "two")])
+        XCTAssertEqual(m.glance().done.map(\.id), [other.id])
+        XCTAssertEqual(m.unread, [other.id])
+        XCTAssertEqual(m.balloon?.noticeID, other.id)
+        XCTAssertEqual(m.balloon?.shownAt, shown.shownAt)
+        try await waitForRecords(3, in: m)
+        XCTAssertEqual(m.balloon?.phase, .waiting)
+        XCTAssertEqual(m.unread.count, 2)
+    }
+    @MainActor func testContinuationRetiresDismissedCompletionFromGlanceOverflow() async throws {
+        let m = makeModel()
+        defer { m.stop() }
+        m.accept([Signal(.alma, "thread/a", .completed)])
+        try await waitForRecords(1, in: m)
+        let first = try XCTUnwrap(m.balloon?.noticeID)
+        m.hideCurrent(ack: true)
+        for i in 0..<HistoryStore.capacity {
+            let other = Signal(.alma, "thread/other-\(i)", .failed)
+            m.record(Notice(Row(signal: other, serial: i + 2)))
+        }
+        XCTAssertEqual(m.glanceOverflow.map(\.id), [first])
+        let unrelated = m.unread
+        m.accept([Signal(.alma, "thread/a", .working)])
+        XCTAssertTrue(m.glance().done.isEmpty)
+        XCTAssertTrue(m.glanceOverflow.isEmpty)
+        XCTAssertEqual(m.unread, unrelated)
+    }
+    @MainActor func testSwitchingOrcaConversationIsNotAContinuation() async throws {
+        let m = makeModel()
+        defer { m.stop() }
+        var tracker = OrcaTracker()
+        m.accept(try snapshot(&tracker, "working"))
+        m.accept(try snapshot(&tracker, "done", outcome: "success"))
+        try await waitForRecords(1, in: m)
+        let first = try XCTUnwrap(m.balloon?.noticeID)
+        m.accept(try snapshot(&tracker, "working", session: "B"))
+        XCTAssertEqual(m.running.first?.conversation, "B")
+        XCTAssertEqual(m.glance().done.map(\.id), [first])
+        XCTAssertEqual(m.unread, [first])
+    }
     @MainActor func testLateOrcaSuccess() async throws {
         let m = makeModel()
         defer { m.stop() }

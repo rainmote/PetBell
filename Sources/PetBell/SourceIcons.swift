@@ -12,6 +12,8 @@ extension Source {
         case .openDesign: return ["io.open-design.desktop"]
         case .codex: return ["com.openai.codex", "com.openai.chat"]
         case .claude: return ["com.anthropic.claudefordesktop"]
+        case .gemini: return ["com.google.GeminiMacOS"]
+        case .antigravity: return ["com.google.antigravity"]
         }
     }
     var launchBundleIDs: [String] {

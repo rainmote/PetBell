@@ -21,6 +21,8 @@ final class SourceIconTests: XCTestCase {
         XCTAssertEqual(Source.t3.iconBundleIDs, ["com.t3tools.t3code", "com.t3tools.t3code.nightly"])
         XCTAssertEqual(Source.orca.iconBundleIDs.first, "com.stablyai.orca")
         XCTAssertEqual(Source.alma.iconBundleIDs, ["com.yetone.alma"])
+        XCTAssertEqual(Source.gemini.iconBundleIDs, ["com.google.GeminiMacOS"])
+        XCTAssertEqual(Source.antigravity.iconBundleIDs, ["com.google.antigravity"])
         XCTAssertEqual(Source.codex.iconBundleIDs.first, "com.openai.codex")
         XCTAssertEqual(Source.openDesign.iconBundleIDs.first, "io.open-design.desktop")
         for source in Source.allCases where source != .claude {
@@ -80,6 +82,41 @@ final class SourceIconTests: XCTestCase {
         XCTAssertNil(SourceIcons.localClaudeMark(in: app))
     }
 
+    @MainActor func testDesktopCompletionIconsAndReturnTargets() throws {
+        let m = PetModel(preview: true)
+        defer { m.stop() }
+        m.enabled = [.gemini, .antigravity]
+        m.sounds = false
+        m.messages = false
+        XCTAssertNotEqual(Source.gemini.mark, Source.antigravity.mark)
+        for (source, name) in [(Source.gemini, "Gemini"), (.antigravity, "Antigravity")] {
+            XCTAssertNotNil(NSImage(systemSymbolName: source.mark, accessibilityDescription: nil))
+            let row = sample(source, 1)
+            let visit = UUID()
+            m.announce(row, noticeID: visit)
+            let balloon = try XCTUnwrap(m.balloon)
+            XCTAssertTrue(balloon.title.hasPrefix(name + " · "))
+            XCTAssertEqual(balloon.iconSources, [source])
+            XCTAssertEqual(balloon.source, source)
+            XCTAssertEqual(balloon.target, row.id)
+            XCTAssertEqual(balloon.noticeID, visit)
+            m.returnTo(source, target: balloon.target, noticeID: visit)
+            XCTAssertNil(m.balloon)
+        }
+    }
+
+    @MainActor func testDesktopDiagnosticsReportScopeWithoutFeedNotes() {
+        let m = PetModel(preview: true)
+        defer { m.stop() }
+        m.enabled = [.gemini, .antigravity]
+        m.info(.gemini, FeedInfo(.active, "private feed note"))
+        m.toggle(.antigravity, false)
+        let report = m.healthReport()
+        XCTAssertTrue(report.contains("Gemini 监听中 · 本机桌面应用 · 仅顶层任务完成"))
+        XCTAssertTrue(report.contains("Antigravity 已关闭 · 本机桌面应用 · 仅顶层任务完成"))
+        XCTAssertFalse(report.contains("private feed note"))
+    }
+
     @MainActor func testSingleWaitingAndResumedReminderRetainSourceAndRoute() throws {
         let m = PetModel(preview: true)
         defer { m.stop() }
@@ -88,7 +125,7 @@ final class SourceIconTests: XCTestCase {
         m.messages = false
         m.enabled = Set(Source.allCases)
         m.confirmAlerts = true
-        for source in Source.allCases {
+        for source in Source.allCases where !source.desktopCompletionOnly {
             let row = sample(source, 1, phase: .waiting)
             let visit = UUID()
             m.announce(row, noticeID: visit)

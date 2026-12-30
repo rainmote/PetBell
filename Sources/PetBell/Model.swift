@@ -216,6 +216,7 @@ final class PetModel: ObservableObject {
     private var t3Generation = 0
     private var almaGeneration = 0
     private var almaOwned = Set<Key>()
+    private var almaCodexTurns = [Key: (run: String, seen: Date)]()
     private var pluginHeard = Date.distantPast
     private var orcaLookup: Task<Void, Never>?
 
@@ -363,7 +364,12 @@ final class PetModel: ObservableObject {
         guard !events.isEmpty else { return }
         var changed = false
         for s in events where enabled.contains(s.source) {
-            if almaOwned.contains(s.key) && (s.phase != .idle || s.namesOnly) { continue }
+            if almaOwned.contains(s.key) && (s.phase != .idle || s.namesOnly) {
+                if !s.namesOnly { rememberAlmaTurn(s) }
+                continue
+            }
+            // The pane can disappear or switch sessions before the writer flushes.
+            if s.phase != .idle && almaCodexTurns[s.key]?.run == s.run { continue }
             if s.source == .orca && s.phase.active && s.run.isEmpty {
                 if let prev = ledger.row(s.key), prev.phase.terminal, s.at < prev.at { continue }
             }
@@ -394,6 +400,11 @@ final class PetModel: ObservableObject {
                     if current.phase == .cancelled { delayed.removeValue(forKey: s.key)?.cancel() }
                 } else {
                     delayed.removeValue(forKey: s.key)?.cancel()
+                    if let old, old.phase == .completed, let current, current.phase.active,
+                        !current.signal.replacesSession
+                    {
+                        reconcileEnding(from: old, to: current)
+                    }
                 }
                 if old?.phase == .waiting, current?.phase == .waiting {
                     removeBalloons { $0.target == s.key && $0.pinned }
@@ -426,6 +437,16 @@ final class PetModel: ObservableObject {
             // Give chained turns a short chance to continue, and coalesce very short permission prompts.
             try? await Task.sleep(nanoseconds: note.row.phase == .waiting ? 140_000_000 : 490_000_000)
             guard !Task.isCancelled, let self else { return }
+            // Orca can commit the native turn mapping after the journal event.
+            // Recheck off the main actor within the existing notification delay.
+            if key.source == .codex, !note.row.signal.run.isEmpty, self.enabled.contains(.orca),
+                let feed = self.journals[.codex], await feed.hosted(note.row.signal, hosts: [.orca]),
+                self.enabled.contains(.orca), !Task.isCancelled
+            {
+                self.accept([Signal(.codex, key.session, .idle, baseline: true)])
+                return
+            }
+            guard !Task.isCancelled else { return }
             self.delayed.removeValue(forKey: key)
             guard self.enabled.contains(key.source), let current = self.ledger.row(key),
                 current.phase.attention,
@@ -563,37 +584,39 @@ final class PetModel: ObservableObject {
         balloons[index] = replacement
     }
 
-    // The CLI can emit "done" before the plug-in learns its outcome. Once
-    // the debounce has fired, amend exactly that notice and retain visit state.
-    private func reconcileEnding(from old: Row, to current: Row) {
+    // A late outcome corrects the original result. Continuing in the source app
+    // acknowledges just that completion, keeping its history and timestamp.
+    private func reconcileEnding(from old: Row, to current: Row?) {
+        let resumed = current?.phase.active == true
+        let replacement = resumed || current?.phase == .cancelled ? nil : current
         func matches(_ item: Notice) -> Bool {
             item.row.id == old.id && item.row.serial == old.serial
         }
-        func corrected(_ item: Notice) -> Notice {
-            var row = current
+        func corrected(_ item: Notice, with result: Row) -> Notice {
+            var row = result
             row.signal.at = item.row.at
             return Notice(row, at: item.at, id: item.id, opened: item.opened)
         }
         if let index = recent.firstIndex(where: matches) {
             let saved = recent[index]
             retractNotification(saved.id.uuidString)
-            if current.phase == .cancelled {
-                recent.remove(at: index)
-                unread.remove(saved.id)
+            if let replacement {
+                recent[index] = corrected(saved, with: replacement)
             } else {
-                recent[index] = corrected(saved)
+                if resumed { recent[index].opened = true } else { recent.remove(at: index) }
+                unread.remove(saved.id)
             }
             persistHistory()
         }
-        if current.phase != .completed {
+        if replacement?.phase != .completed {
             for item in glanceOverflow where matches(item) { retractNotification(item.id.uuidString) }
             glanceOverflow.removeAll(where: matches)
         }
         if let index = burst.firstIndex(where: matches) {
-            if current.phase == .cancelled {
-                burst.remove(at: index)
+            if let replacement {
+                burst[index] = corrected(burst[index], with: replacement)
             } else {
-                burst[index] = corrected(burst[index])
+                burst.remove(at: index)
             }
             redrawBurst()
         }
@@ -798,6 +821,7 @@ final class PetModel: ObservableObject {
         t3Feed = nil
         almaGeneration &+= 1
         almaOwned.removeAll()
+        almaCodexTurns.removeAll()
         historyIO.sync {}
         delayed.values.forEach { $0.cancel() }
         delayed.removeAll()
@@ -849,6 +873,7 @@ extension PetModel {
         resumeIfDue()
         trimHistory()
         ledger.trim()
+        almaCodexTurns = almaCodexTurns.filter { Date().timeIntervalSince($0.value.seen) < 86400 }
         if !running.isEmpty { running = ledger.active }
         acknowledged = acknowledged.filter { ledger.row($0.key)?.phase == .waiting }
         if let b = balloons.first(where: { $0.pinned }), let k = b.target, ledger.row(k)?.phase != .waiting {
@@ -876,7 +901,8 @@ extension PetModel {
             case .alma:
                 almaGeneration &+= 1
                 almaOwned.removeAll()
-            case .openDesign: break
+                almaCodexTurns.removeAll()
+            case .openDesign, .gemini, .antigravity: break
             }
             return
         }
@@ -884,9 +910,35 @@ extension PetModel {
         switch source {
         case .codex, .claude: startJournal(source)
         case .openDesign: startOpenDesign()
+        case .gemini:
+            let feed = GeminiFeed(home)
+            startDesktopFeed(source) { running, _ in await feed.tick(appRunning: running) }
+        case .antigravity:
+            let feed = AntigravityFeed(home)
+            startDesktopFeed(source) { running, force in await feed.tick(appRunning: running, force: force) }
         case .t3: startT3()
         case .orca: startOrca()
         case .alma: startAlma()
+        }
+    }
+    private func startDesktopFeed(
+        _ source: Source, sample: @escaping @Sendable (Bool, Bool) async -> ([Signal], FeedInfo)
+    ) {
+        let ids = source.launchBundleIDs
+        feedTasks[source] = Task { [weak self] in
+            var refresh = -1
+            while !Task.isCancelled, let self {
+                let online = ids.contains {
+                    !NSRunningApplication.runningApplications(withBundleIdentifier: $0).isEmpty
+                }
+                let force = refresh != self.refreshEpoch
+                refresh = self.refreshEpoch
+                let (events, link) = await sample(online, force)
+                guard !Task.isCancelled else { return }
+                self.info(source, link)
+                self.accept(events)
+                await Self.watch(online ? 650 : 1800)
+            }
         }
     }
     private func startJournal(_ source: Source) {
@@ -959,12 +1011,25 @@ extension PetModel {
             await feed.stop()
         }
     }
+    private func rememberAlmaTurn(_ signal: Signal) {
+        guard signal.source == .codex, !signal.run.isEmpty else { return }
+        almaCodexTurns[signal.key] = (signal.run, Date())
+    }
     func takeAlma(_ events: [Signal], owned: Set<Key>, generation: Int) {
         guard enabled.contains(.alma), generation == almaGeneration else { return }
         // A journal or an older installed relay can race the first pane snapshot.
         // Retire its wait and cancel any queued CLI notification before publishing Alma.
         let retire = owned.subtracting(almaOwned).compactMap { key -> Signal? in
-            guard ledger.row(key)?.phase.active == true || delayed[key] != nil else { return nil }
+            guard let row = ledger.row(key) else { return nil }
+            if !row.phase.active && delayed[key] == nil {
+                // A late first snapshot can even trail the notification delay.
+                // Do not retract older, independently completed turns on reconnect.
+                guard key.source == .codex, !row.signal.baseline, abs(row.at.timeIntervalSinceNow) < 5 else {
+                    return nil
+                }
+                reconcileEnding(from: row, to: nil)
+            }
+            rememberAlmaTurn(row.signal)
             return Signal(key.source, key.session, .idle, baseline: true)
         }
         almaOwned = owned
@@ -1111,6 +1176,7 @@ extension PetModel {
                 [
                     .t3: "WebSocket · 实时监听", .openDesign: "本机设计任务 · 只读", .orca: "聊天与终端 · CLI 监听",
                     .alma: "对话与 herdr · 本机实时监听",
+                    .gemini: "桌面对话 · 只读", .antigravity: "任务摘要 · 只读",
                     .codex: "本机会话 · 增量监听", .claude: "本机会话与运行状态",
                 ][
                     src]!)

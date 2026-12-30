@@ -111,8 +111,8 @@ private struct ReminderGlyph: View {
                     .offset(x: 8, y: 7)
             }.frame(width: 43, height: 41)
         } else if !sources.isEmpty {
-            let columns = sources.count > 4 ? 3 : 2
-            let side: CGFloat = columns == 3 ? 18 : 21
+            let columns = (sources.count + 1) / 2
+            let side = CGFloat(min(21, 56 / columns))
             VStack(spacing: 0) {
                 HStack(spacing: 0) {
                     ForEach(sources.prefix(columns)) { PlatformGlyph(source: $0, side: side) }

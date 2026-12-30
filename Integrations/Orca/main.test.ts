@@ -31,6 +31,10 @@ test('隔离的收件箱只收到一次等待和一次完成', async () => {
     await w.emit('agent.status.changed', { ...base, state: 'waiting', receivedAt: now + 1 })
     await w.emit('agent.status.changed', { ...base, state: 'waiting', receivedAt: now + 2 })
     await w.emit('agent.status.changed', {
+      ...base, state: 'done', receivedAt: now + 3,
+      mainAgent: { state: 'working', stateStartedAt: now + 2 }
+    })
+    await w.emit('agent.status.changed', {
       ...base, state: 'done', receivedAt: now + 4,
       mainAgent: { state: 'done', outcome: 'success', stateStartedAt: now + 3 }
     })

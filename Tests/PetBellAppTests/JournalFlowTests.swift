@@ -1,10 +1,64 @@
 #if DEBUG
     import Foundation
     import PetBellCore
+    import SQLite3
     import XCTest
     @testable import PetBell
 
     final class JournalFlowTests: XCTestCase {
+        @MainActor func testDesktopCompletionsAreIndependentOfHostAndRespectSourceSwitches() async throws {
+            let model = PetModel(preview: true)
+            defer { model.stop() }
+            model.enabled = [.gemini, .antigravity, .orca]
+            model.quiet = false
+            model.sounds = false
+            model.finishAlerts = true
+            let events = model.enabled.map { Signal($0, "same", .completed, run: "one") }
+            model.accept(events + events)
+            try await Task.sleep(for: .milliseconds(750))
+            XCTAssertEqual(Set(model.recent.map(\.row.source)), [.gemini, .antigravity, .orca])
+            XCTAssertEqual(model.recent.count, 3)
+            XCTAssertEqual(model.unread.count, 3)
+            model.accept([Signal(.gemini, "next", .completed), Signal(.antigravity, "next", .completed)])
+            model.toggle(.gemini, false)
+            model.toggle(.antigravity, false)
+            model.accept([Signal(.orca, "next", .completed)])
+            try await Task.sleep(for: .milliseconds(750))
+            XCTAssertEqual(model.recent.filter { $0.row.id.session == "next" }.map(\.row.source), [.orca])
+        }
+
+        @MainActor func testOrcaSubmissionArrivesWhileCodexCompletionIsQueued() async throws {
+            let fm = FileManager.default
+            let root = fm.temporaryDirectory.appendingPathComponent("petbell-flow-\(UUID())")
+            let home = Home(root: root, env: [:])
+            let model = PetModel(home: home, preview: true)
+            model.startTestJournals()
+            defer {
+                model.stop()
+                try? fm.removeItem(at: root)
+            }
+            // Enable the ownership lookup without launching a real Orca poller.
+            model.enabled.insert(.orca)
+            model.accept([
+                Signal(.codex, "shared", .completed, run: "host"),
+                Signal(.orca, "pane", .completed),
+                Signal(.codex, "direct", .completed, run: "host"),
+            ])
+            let file = root.appendingPathComponent("Library/Application Support/orca/agent-session-domain.db")
+            try fm.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            var db: OpaquePointer?
+            XCTAssertEqual(sqlite3_open(file.path, &db), SQLITE_OK)
+            defer { sqlite3_close(db) }
+            let sql = """
+                CREATE TABLE journal_submission_attempts(codex_thread_id, codex_turn_id);
+                INSERT INTO journal_submission_attempts VALUES ('shared','host');
+                """
+            XCTAssertEqual(sqlite3_exec(db, sql, nil, nil, nil), SQLITE_OK)
+            try await Task.sleep(for: .milliseconds(750))
+            XCTAssertEqual(Set(model.recent.map(\.row.id)), [Key(.codex, "direct"), Key(.orca, "pane")])
+            XCTAssertEqual(model.unread.count, 2)
+        }
+
         @MainActor func testWatcherToBalloonAndHookDeduplication() async throws {
             let fm = FileManager.default
             let root = fm.temporaryDirectory.appendingPathComponent("petbell-flow-\(UUID())")
@@ -100,6 +154,14 @@
             try await wait("claude-done") {
                 model.balloon?.phase == .completed && model.balloon?.source == .claude
             }
+            let completion = try XCTUnwrap(model.balloon?.noticeID)
+            var followUp = row
+            followUp["uuid"] = "next-input"
+            followUp["timestamp"] = Date().timeIntervalSince1970
+            try otherHandle.write(contentsOf: JSONSerialization.data(withJSONObject: followUp) + Data([10]))
+            try await wait("claude-continue") { model.workingCount == 1 && model.balloon == nil }
+            XCTAssertFalse(model.unread.contains(completion))
+            XCTAssertEqual(model.glance().done.map(\.row.source), [.codex])
             XCTAssertEqual(model.recent.count, 3)
             model.toggle(.claude, false)
             XCTAssertTrue(model.checkingInbox)
@@ -172,9 +234,11 @@
                 model.toggle(.orca, false)
                 model.toggle(.claude, false)
                 model.toggle(.codex, false)
-                XCTAssertEqual(model.activeFeedSources, [.openDesign, .t3, .alma])
+                XCTAssertEqual(model.activeFeedSources, [.openDesign, .t3, .alma, .gemini, .antigravity])
                 XCTAssertFalse(model.checkingInbox)
                 await Task.yield()
+                model.toggle(.gemini, false)
+                model.toggle(.antigravity, false)
                 model.toggle(.t3, false)
                 model.toggle(.openDesign, false)
                 model.toggle(.alma, false)

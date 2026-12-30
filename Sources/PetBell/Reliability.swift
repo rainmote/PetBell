@@ -274,6 +274,7 @@ extension PetModel {
             if src == .codex || src == .claude { text += " · 权限钩子" + hook }
             if src == .orca { text += orcaPush ? " · 已收到插件事件" : " · CLI" }
             if src == .alma { text += " · 本机 WebSocket" }
+            if src.desktopCompletionOnly { text += " · 本机桌面应用 · 仅顶层任务完成" }
             if src == .t3 { text += useWS ? " · 优先实时" : " · 仅数据库" }
             text += lastEvent[src] == nil ? " · 本次未收到事件" : " · 本次收到过事件"
             lines.append(text)
@@ -291,6 +292,10 @@ extension PetModel {
         systemNote =
             NSPasteboard.general.setString(healthReport(), forType: .string) ? "已复制诊断信息，未包含会话或项目名称。" : "未能写入剪贴板。"
     }
+}
+
+extension Source {
+    var desktopCompletionOnly: Bool { self == .gemini || self == .antigravity }
 }
 
 extension LinkState {

@@ -1,7 +1,7 @@
 import Foundation
 
 public enum Source: String, CaseIterable, Codable, Sendable, Identifiable {
-    case t3, orca, alma, openDesign, codex, claude
+    case t3, orca, alma, openDesign, codex, claude, gemini, antigravity
     public var id: String { rawValue }
     public var name: String {
         switch self {
@@ -11,6 +11,8 @@ public enum Source: String, CaseIterable, Codable, Sendable, Identifiable {
         case .openDesign: return "Open Design"
         case .codex: return "Codex"
         case .claude: return "Claude Code"
+        case .gemini: return "Gemini"
+        case .antigravity: return "Antigravity"
         }
     }
 }
@@ -53,7 +55,7 @@ public struct Signal: Sendable {
     public internal(set) var namesOnly = false
     // A pane can be reused for an older Orca conversation. Its timestamps
     // and display names are independent of those from the previous session.
-    var replacesSession = false
+    public internal(set) var replacesSession = false
     // A question can survive a transport switch. A design run can appear in several tables.
     var requestID: String?
     var designRunID: String?

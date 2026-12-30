@@ -56,6 +56,8 @@
 | Orca | 通过本机 CLI 查询聊天和终端任务 | 可安装并在 Orca 审核[实时插件](Integrations/Orca)，补充短暂状态 |
 | [Alma](Docs/使用指南.md#alma) | 桌面端本机对话、授权、提问和 herdr 窗格状态 | 只需开启 Alma，无需为它启用 Codex 或 Claude Code 钩子 |
 | Open Design | 桌面版的本地设计任务和待回答状态 | 自定义数据目录可指定 `OD_DATA_DIR` |
+| Gemini | Mac 桌面端的对话完成提醒 | 无需钩子，`gemini` 命令行调用由宿主应用提醒 |
+| Antigravity | 桌面端的主任务完成提醒，跳过子代理 | 无需钩子，`agy` 命令行调用由宿主应用提醒 |
 | Codex | 本机会话日志、任务结束和可识别的问题 | 权限弹窗需在「接入」启用钩子，再在 Codex 的 `/hooks` 中审核 |
 | Claude Code | 本地会话状态、提问和完成事件 | 权限弹窗需启用钩子，再重开会话并按提示审核 |
 

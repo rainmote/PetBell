@@ -123,7 +123,7 @@ final class LiveTests: XCTestCase {
         XCTAssertNotNil(AlmaHost.find(home))
         if let rollout = ProcessInfo.processInfo.environment["PETBELL_ALMA_ROLLOUT"] {
             let file = URL(fileURLWithPath: rollout)
-            XCTAssertTrue(AlmaHost.managesRollout(file))
+            XCTAssertTrue(CLIHost.managesRollout(file, home: home))
         }
         for key in ["HC_TERMINAL_ID", "HERDR_PANE_ID"] {
             let raw: Object = ["session_id": "s", "hook_event_name": "PermissionRequest"]
